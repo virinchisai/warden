@@ -9,7 +9,7 @@ from pathlib import Path
 from warden import signer
 from warden.policy import Policy
 from warden.proxy.routes import ACTIONS
-from warden.slips import MAX_TTL_SECONDS
+from warden.slips import MAX_TTL_SECONDS, PRESETS
 
 DEFAULT_PATH = "config/warden.toml"
 
@@ -34,6 +34,7 @@ class Config:
     tls_cert: Path | None = None  # proxy certificate chain
     tls_key: Path | None = None  # proxy private key
     ca_file: Path | None = None  # agent trust bundle for the proxy
+    production: bool = False
     policy: Policy = Policy()
     approvers: frozenset[str] = frozenset()
     approval_mode: str = "local"
@@ -84,6 +85,20 @@ def load(path: str | None = None) -> Config:
         return Path(proxy[name])
 
     policy = Policy.parse(raw["policy"], ACTIONS) if "policy" in raw else Policy()
+    production = proxy.get("production", False)
+    if not isinstance(production, bool):
+        raise ValueError("proxy.production must be a boolean")
+    if production:
+        if policy.grants is None:
+            raise ValueError("production requires an explicit organization policy")
+        actions = set(PRESETS["read"]["allow"]) | set(PRESETS["fix"]["allow"])
+        if any(action not in actions for _, _, action in policy.grants):
+            raise ValueError("production grants must stay within read and fix actions")
+        reviewed = proxy.get("ci_reviewed_repositories", [])
+        repos = {repo for repo, _, _ in policy.grants}
+        if not isinstance(reviewed, list) or not all(isinstance(r, str) and r.lower() in repos for r in reviewed):
+            raise ValueError("ci_reviewed_repositories must list exact policy repositories")
+        policy = Policy(policy.grants, frozenset(r.lower() for r in reviewed))
     names = slips.get("approvers", [])
     if not isinstance(names, list) or not all(
         isinstance(n, str) and n and n.strip() == n and "*" not in n for n in names
@@ -118,10 +133,14 @@ def load(path: str | None = None) -> Config:
         tls_key=tls_path("tls_key"),
         ca_file=tls_path("ca_file"),
         policy=policy,
+        production=production,
         approvers=owners,
         approval_mode=slips.get("approval_mode", "local"),
         checkpoint=Path(receipts["checkpoint"]) if "checkpoint" in receipts else None,
     )
+    if production and (not cfg.github_app_id or not cfg.upstream.startswith("https://")
+                       or cfg.approval_mode != "security-key" or not cfg.tls_cert or not cfg.tls_key):
+        raise ValueError("production requires a GitHub App, HTTPS, TLS keys and security-key approvals")
     if cfg.approval_mode not in ("local", "ssh", "security-key"):
         raise ValueError("slips.approval_mode must be local, ssh or security-key")
     if (not isinstance(cfg.branch_source, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", cfg.branch_source)

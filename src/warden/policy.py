@@ -11,7 +11,12 @@ class Policy:
     # Exact (repository, issuer, action) triples avoid combining unrelated grants.
     grants: frozenset[tuple[str, str, str]] | None = None
 
+    # None in development. Production starts read-only until each repository's CI is reviewed.
+    ci_reviewed: frozenset[str] | None = None
+
     def permits(self, repo: str, issuer: str, action: str) -> bool:
+        if self.ci_reviewed is not None and not action.endswith(":read") and repo.lower() not in self.ci_reviewed:
+            return False
         return self.grants is None or (repo.lower(), issuer, action) in self.grants
 
     def check_scope(self, scope: Scope, issuer: str):

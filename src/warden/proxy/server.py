@@ -10,8 +10,8 @@ import socket
 import ssl
 import sys
 import threading
-from collections import defaultdict
 from collections.abc import Callable
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import SplitResult, urlsplit
@@ -22,6 +22,8 @@ from . import routes
 from .enforce import Enforcer, Outcome
 
 MAX_BODY_BYTES = 10 * 1024 * 1024
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_WORKERS = 32
 TIMEOUT_SECONDS = 30
 # Only these request headers reach GitHub; everything else (Authorization, X-Warden-*,
 # Cookie, method overrides, hop-by-hop) is dropped.
@@ -32,7 +34,7 @@ LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
 def _parse_upstream(upstream: str) -> SplitResult:
     u = urlsplit(upstream)
-    if u.scheme not in ("https", "http") or not u.hostname:
+    if u.scheme not in ("https", "http") or not u.hostname or u.username or u.password or u.query or u.fragment:
         raise ValueError(f"upstream must be an http(s) URL: {upstream!r}")
     if u.scheme == "http" and u.hostname not in LOOPBACK:
         raise ValueError(f"refusing plain-http upstream {upstream!r}: the GitHub token would travel unencrypted")
@@ -45,7 +47,10 @@ def _request(u: SplitResult, method: str, path: str, headers: dict, body: bytes 
     try:
         conn.request(method, u.path.rstrip("/") + path, body=body, headers=headers)
         resp = conn.getresponse()
-        return resp.status, resp.getheaders(), resp.read()
+        response = resp.read(MAX_RESPONSE_BYTES + 1)
+        if len(response) > MAX_RESPONSE_BYTES or resp.length:
+            raise ValueError("oversized or incomplete upstream response")
+        return resp.status, resp.getheaders(), response
     finally:
         conn.close()
 
@@ -93,14 +98,6 @@ def source_lookup(upstream: str, token: Token, branch: str) -> Callable[[str], s
     return lookup
 
 
-class _NoLock:
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-
 def log_outcome(outcome: Outcome) -> None:
     print(json.dumps(outcome.to_record()), file=sys.stderr, flush=True)
 
@@ -131,12 +128,31 @@ def make_server(
         address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
         daemon_threads = False  # drain in-flight requests before marking a clean shutdown
 
+        slots = threading.BoundedSemaphore(MAX_WORKERS)
+        request_queue_size = 64
+
+        def process_request(self, request, client_address):
+            if not self.slots.acquire(blocking=False):
+                self.shutdown_request(request)
+                return
+            try:
+                super().process_request(request, client_address)
+            except BaseException:
+                self.slots.release()
+                raise
+
         def server_close(self):
             super().server_close()
             if enforcer is not None:
                 enforcer.close()
 
         def process_request_thread(self, request, client_address):
+            try:
+                self._serve_client(request, client_address)
+            finally:
+                self.slots.release()
+
+        def _serve_client(self, request, client_address):
             # A slow handshake must not block acceptance of other connections.
             if context is not None:
                 try:
@@ -147,18 +163,15 @@ def make_server(
                     return
             super().process_request_thread(request, client_address)
 
-    # One lock per PR, held from decision to forward: otherwise an agent could check a merge
-    # against base 'dev', then retarget the PR to 'main' before the merge is sent.
-    # shortcut: in-process only and never pruned; use a shared lock if several proxies run.
-    pr_locks: defaultdict = defaultdict(threading.Lock)
-    pr_locks_guard = threading.Lock()
+    # Fixed stripes serialize the same PR without retaining an unbounded set
+    # of attacker-controlled PR numbers. Collisions only reduce concurrency.
+    pr_locks = [threading.Lock() for _ in range(256)]
 
     def lock_for(method: str, path: str):
         route = routes.match(method, path, {})
         if route is None or route.pr_number is None:
-            return _NoLock()
-        with pr_locks_guard:
-            return pr_locks[(route.repo.lower(), route.pr_number)]
+            return nullcontext()
+        return pr_locks[hash((route.repo.lower(), route.pr_number)) % len(pr_locks)]
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "warden-proxy"
@@ -170,11 +183,12 @@ def make_server(
         def _send(self, status: int, headers, body: bytes, outcome: Outcome | None = None):
             self.send_response(status)
             for k, v in headers:
-                if k.lower() not in DROP_RESPONSE_HEADERS:
+                if k.lower() not in DROP_RESPONSE_HEADERS and not k.lower().startswith("x-warden-"):
                     self.send_header(k, v)
             if outcome is not None:
                 self.send_header("X-Warden-Decision", "allow" if outcome.decision.allowed else "deny")
-                self.send_header("X-Warden-Rule", outcome.decision.rule)
+                rule = outcome.decision.rule
+                self.send_header("X-Warden-Rule", rule if rule.isascii() and rule.isprintable() else "see-receipt")
                 if outcome.slip:
                     self.send_header("X-Warden-Slip-Id", outcome.slip.slip_id)
             self.send_header("Content-Length", str(len(body)))
@@ -192,7 +206,7 @@ def make_server(
                 self._dispatch()
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 self.close_connection = True
-            except (OSError, ValueError, KeyError, TypeError):
+            except (OSError, ValueError, KeyError, TypeError, RecursionError):
                 self.close_connection = True
                 return self._refuse(503, {"decision": "deny", "rule": "storage-failure",
                                           "reason": "could not verify local state"})
@@ -215,6 +229,11 @@ def make_server(
             if agent_id is None:
                 self.close_connection = True
                 return self._refuse(401, {"decision": "deny", "rule": "agent-auth", "reason": why})
+            if self.path.startswith("/_warden/") and length > 65536:
+                return self._refuse(413, {"decision": "deny", "rule": "bad-request", "reason": "oversized request"})
+            if length and (self.command == "GET" or self.headers.get_content_type() != "application/json"
+                           or len(self.headers.get_all("Content-Type", [])) != 1):
+                return self._refuse(400, {"decision": "deny", "rule": "bad-request", "reason": "expected JSON"})
             body = self.rfile.read(length)
             if len(body) != length:
                 return self._refuse(400, {"decision": "deny", "rule": "bad-request", "reason": "incomplete body"})
@@ -229,9 +248,9 @@ def make_server(
             outcome = enforcer.decide(self.command, self.path, slip_token, agent_id, body)
             try:
                 finish = on_outcome(outcome)
-            except Exception as e:
+            except Exception:
                 enforcer.halted.set()
-                record = {**outcome.to_record(), "decision": "deny", "reason": f"decision could not be recorded: {e}"}
+                record = {**outcome.to_record(), "decision": "deny", "reason": "decision could not be recorded"}
                 return self._refuse(500, record)
             if not outcome.decision.allowed:
                 return self._refuse(403, outcome.to_record(), outcome)
@@ -240,7 +259,8 @@ def make_server(
             error, error_status = "", 502
             try:
                 headers.update(_auth(token, outcome.repo, outcome.action))
-                if not enforcer.still_active(outcome.slip):
+                if (agent_api.agent_for(self.headers.get("Authorization"))[0] != agent_id
+                        or not enforcer.still_active(outcome.slip)):
                     error, error_status = "permission no longer active before forwarding", 403
                 else:
                     state = "unknown"

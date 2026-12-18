@@ -208,6 +208,20 @@ def build_proxy(cfg, token, quiet: bool = False):
     """Proxy server wired to the receipt log. Every decision is receipted before forwarding."""
     from warden.proxy.server import log_outcome, pr_base_lookup, source_lookup
 
+    if cfg.production:
+        from warden.proxy.github_app import GitHubAppToken
+
+        if cfg.proxy_host not in ("127.0.0.1", "::1") or not isinstance(token, GitHubAppToken):
+            raise CliError("production requires a loopback listener and GitHub App credentials")
+        if os.access(cfg.keys_dir, os.W_OK) or any(os.access(p, os.W_OK) for p in cfg.keys_dir.glob("*.pub.json")):
+            raise CliError("the production service must not be able to change trusted keys")
+        enrolled = set()
+        for candidate in store.load_keyring(cfg.keys_dir).values():
+            if candidate.owner in cfg.approvers and candidate.alg == signer.ssh.ALG:
+                signer.ssh.public_key(signer.b64d(candidate.public_key), hardware=True)
+                enrolled.add(candidate.owner)
+        if not cfg.approvers or cfg.approvers - enrolled:
+            raise CliError("enroll a security key for each configured production approver")
     key = store.find_signing_key(cfg.keys_dir, cfg.receipt_signer, cfg.algorithm)
     if key is None:
         raise CliError(
@@ -237,7 +251,8 @@ def build_proxy(cfg, token, quiet: bool = False):
                               approval_mode=cfg.approval_mode, lookup_source=source_lookup(cfg.upstream, token, cfg.branch_source))
     from warden.proxy.agent_api import AgentAPI
 
-    agent_api = AgentAPI(cfg.data_dir, cfg.keys_dir, cfg.receipts_path, cfg.receipt_signer, checkpoint=cfg.checkpoint)
+    agent_api = AgentAPI(cfg.data_dir, cfg.keys_dir, cfg.receipts_path, cfg.receipt_signer, checkpoint=cfg.checkpoint,
+                         detached=cfg.approval_mode != "local")
     try:
         check = _verify_receipts(cfg)
         if not check.ok:

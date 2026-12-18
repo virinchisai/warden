@@ -21,7 +21,8 @@ _REQ = re.compile(r"/_warden/requests/([0-9a-f]{32})")
 
 class AgentAPI:
     def __init__(self, data_dir: Path, keys_dir: Path, receipts_path: Path, receipt_signer: str,
-                 clock: Callable[[], float] = time.time, *, checkpoint: Path | None = None):
+                 clock: Callable[[], float] = time.time, *, checkpoint: Path | None = None, detached: bool = False):
+        self.detached = detached
         self.checkpoint = checkpoint
         self.data_dir, self.keys_dir = Path(data_dir), Path(keys_dir)
         self.receipts_path, self.receipt_signer, self.clock = Path(receipts_path), receipt_signer, clock
@@ -54,8 +55,9 @@ class AgentAPI:
                 req = requests.create_request(
                     self.data_dir / "requests", agent_id, data.get("repos"), data.get("preset", "fix") or None,
                     data.get("allow") or [], [], data.get("ttl_seconds", 900), str(data.get("reason", "")), now)
-                return 201, {"request_id": req["request_id"], "status": "pending",
-                             "next": f"Ask a human to run: warden slip approve {req['request_id']} --issuer <their-email>"}
+                command = (f"warden slip export-request {req['request_id']} --out request.json" if self.detached
+                           else f"warden slip approve {req['request_id']} --issuer <their-email>")
+                return 201, {"request_id": req["request_id"], "status": "pending", "next": f"Ask a human to run {command}"}
             m = _REQ.fullmatch(path)
             if method == "GET" and m:
                 req = requests.load_request(self.data_dir / "requests", m[1])

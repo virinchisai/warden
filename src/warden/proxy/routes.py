@@ -46,7 +46,11 @@ def _file(m, body):
     except UnicodeError:
         path = ""
     # A residual escape could be decoded again by an intermediary.
-    return {"branch": _branch(body.get("branch")), "path": None if "%" in path else _file_path(path)}
+    branch = body.get("branch")
+    # Contents API expects a short branch name, unlike the refs API.
+    if not isinstance(branch, str) or branch.startswith("refs/") or not branch:
+        branch = None
+    return {"branch": branch, "path": None if "%" in path else _file_path(path)}
 
 
 def _tree(m, body):

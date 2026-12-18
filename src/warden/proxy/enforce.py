@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from warden.policy import Policy
-from warden.slips import Decision, Slip, agents, integrity, store, verify_slip
+from warden.slips import Decision, Slip, build_scope, agents, integrity, store, verify_slip
 
 from warden.slips.presets import PATH_GUARDS
 
@@ -137,6 +137,9 @@ class Enforcer:
                 and not any(r.action == route.action and not r.when for r in slip.scope.deny)):
             context["base"] = self._pr_base(route.repo, route.pr_number)
         decision = slip.scope.check(route.repo, route.action, context)
+        if decision.allowed and self.policy.ci_reviewed is not None and not route.action.endswith(":read"):
+            # Mandatory even for a hand-crafted or previously issued custom slip.
+            decision = build_scope([route.repo], "fix").check(route.repo, route.action, context)
         if decision.allowed and permitted:
             for guard in PATH_GUARDS:
                 if guard.matches(route.action, context):
@@ -161,7 +164,9 @@ class Enforcer:
         return (not self.halted.is_set()
                 and not agents.is_disabled(self.revocations.parent, slip.agent_id)
                 and not store.load_revoked(self.revocations).covers(slip)
-                and self.clock() < slip.expires_at)
+                and verify_slip(slip, store.load_keyring(self.keys_dir), int(self.clock()),
+                                receipt_signer=self.receipt_signer, approvers=self.approvers,
+                                approval_mode=self.approval_mode).allowed)
 
     def _trip(self, slip: Slip, decision: Decision) -> Decision:
         """Revoke the slip and every other slip this agent holds: it tried a high-risk action."""

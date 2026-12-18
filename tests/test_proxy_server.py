@@ -225,7 +225,9 @@ def test_cli_proxy_writes_verifiable_receipts(tmp_path):
         upstream.shutdown()
 
     rows = [json.loads(x) for x in cfg.receipts_path.read_text().splitlines()]
-    assert [(r["decision"], r["action"]) for r in rows] == [("allow", "pulls:create"), ("deny", "pulls:merge")]
+    assert [(r["decision"], r["action"]) for r in rows] == [
+        ("allow", "pulls:create"), ("result", "pulls:create"), ("deny", "pulls:merge")]
+    assert rows[1]["context"] == {"decision_hash": rows[0]["hash"], "state": "success", "http_status": 201}
     assert all(r["issuer"] == "alice@example.com" and r["slip_id"] == slip.slip_id for r in rows)
     assert verify_log(cfg.receipts_path, store.load_keyring(cfg.keys_dir), cfg.receipt_signer).ok
 

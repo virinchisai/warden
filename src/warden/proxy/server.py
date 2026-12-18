@@ -52,6 +52,7 @@ def _request(u: SplitResult, method: str, path: str, headers: dict, body: bytes 
 
 
 Token = str | None | Callable[[], str]  # a fixed token, none, or a provider (e.g. GitHub App) called per request
+RecordResult = Callable[[str, int, str], None]
 
 
 def _auth(token: Token) -> dict:
@@ -92,7 +93,7 @@ def make_server(
     enforcer: Enforcer,
     upstream: str,
     token: Token,
-    on_outcome: Callable[[Outcome], None] = log_outcome,
+    on_outcome: Callable[[Outcome], RecordResult | None] = log_outcome,
     agent_api=None,
     *,
     tls_cert: Path | None = None,
@@ -208,21 +209,42 @@ def make_server(
         def _decide_and_forward(self, body: bytes, slip_token, agent_id):
             outcome = enforcer.decide(self.command, self.path, slip_token, agent_id, body)
             try:
-                on_outcome(outcome)
+                finish = on_outcome(outcome)
             except Exception as e:
+                enforcer.halted.set()
                 record = {**outcome.to_record(), "decision": "deny", "reason": f"decision could not be recorded: {e}"}
-                return self._refuse(500, record, outcome)
+                return self._refuse(500, record)
             if not outcome.decision.allowed:
                 return self._refuse(403, outcome.to_record(), outcome)
-            if enforcer.halted.is_set():
-                return self._refuse(503, {"decision": "deny", "rule": "storage-failure", "reason": "proxy halted"})
-
             headers = {k: self.headers[k] for k in FORWARD_REQUEST_HEADERS if self.headers.get(k)}
+            state, status, request_id = "not-sent", 0, ""
+            error = ""
             try:
                 headers.update(_auth(token))
-                status, resp_headers, resp_body = _request(u, self.command, self.path, headers, body or None)
-            except (OSError, ValueError) as e:  # ValueError: token provider got a bad response
-                return self._refuse(502, {**outcome.to_record(), "reason": f"upstream error: {e}"}, outcome)
+                if enforcer.halted.is_set():
+                    error = "proxy halted before forwarding"
+                else:
+                    state = "unknown"
+                    status, resp_headers, resp_body = _request(u, self.command, self.path, headers, body or None)
+                    state = "success" if 200 <= status < 300 else "http-error" if status >= 400 else "redirect"
+                    request_id = next((v[:128] for k, v in resp_headers if k.lower() == "x-github-request-id"), "")
+            except (OSError, ValueError, http.client.HTTPException) as e:
+                if state == "not-sent":
+                    error = f"upstream error: {e}"
+                else:
+                    state = "timeout" if isinstance(e, TimeoutError) else "unknown"
+                    error = f"upstream {state}. Check GitHub before retrying"
+            try:
+                if finish is not None:
+                    finish(state, status, request_id)
+            except Exception:
+                enforcer.halted.set()
+                error = "could not record the upstream result. Proxy halted. Check GitHub before retrying"
+            if error:
+                # The decision was allowed. A transport failure does not establish whether a write landed.
+                record = {"decision": "error", "rule": "upstream-result", "reason": error}
+                payload = json.dumps({"message": error, "warden": record}).encode()
+                return self._send(502, [("Content-Type", "application/json")], payload, outcome)
             self._send(status, resp_headers, resp_body, outcome)
 
         do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _handle

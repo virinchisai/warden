@@ -205,9 +205,20 @@ def build_proxy(cfg, token, quiet: bool = False):
     log = ReceiptLog(cfg.receipts_path, key, store.load_private_key(cfg.keys_dir, key.kid), cfg.digest)
 
     def record(outcome):
-        log.append(outcome.to_record())
+        receipt = log.append(outcome.to_record())
         if not quiet:
             log_outcome(outcome)
+
+        def finish(state, status, request_id):
+            context = {"decision_hash": receipt.hash, "state": state}
+            if status:
+                context["http_status"] = status
+            if request_id:
+                context["github_request_id"] = request_id
+            log.append({**outcome.to_record(), "decision": "result", "rule": "github-result",
+                        "reason": f"GitHub {state}" + (f" (HTTP {status})" if status else ""), "context": context})
+
+        return finish if outcome.decision.allowed else None
 
     enforcer = proxy.Enforcer(cfg.keys_dir, cfg.revocations, pr_base_lookup(cfg.upstream, token), policy=cfg.policy)
     from warden.proxy.agent_api import AgentAPI
@@ -349,8 +360,9 @@ def cmd_receipts_list(cfg, args) -> int:
         if args.json:
             print(json.dumps(r.to_dict(), sort_keys=True))
         else:
+            detail = f" {r.reason} for={r.context.get('decision_hash', '-')}" if r.decision == "result" else ""
             print(_safe(f"{r.seq:>5} {_ts(r.ts)} {r.decision.upper():<5} {r.method:<5} {r.action or '-':<15} "
-                        f"{r.repo or '-':<20} {r.rule}  slip={r.slip_id or '-'} issuer={r.issuer or '-'} agent={r.agent_id or '-'}"))
+                        f"{r.repo or '-':<20} {r.rule}  slip={r.slip_id or '-'} issuer={r.issuer or '-'} agent={r.agent_id or '-'}{detail}"))
     return 0
 
 
@@ -456,7 +468,7 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--slip", dest="slip_id")
     rl.add_argument("--agent", dest="agent_id")
     rl.add_argument("--issuer")
-    rl.add_argument("--decision", choices=("allow", "deny"))
+    rl.add_argument("--decision", choices=("allow", "deny", "result"))
     rl.add_argument("--repo")
     rl.add_argument("--action")
     rl.add_argument("--limit", type=int, help="only the last N matches")

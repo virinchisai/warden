@@ -41,3 +41,11 @@ token_env = "GITHUB_TOKEN"            # env var with the proxy's GitHub token; a
 # Key owner whose newest key (for [signing] algorithm) signs receipts.
 # Create it once: warden key new --owner warden-proxy
 signer = "warden-proxy"
+
+# Optional organization policy. When enabled, only listed combinations can be
+# signed or used, even for slips issued earlier. Use exact repos and issuers.
+# Restart the proxy after editing. Keep the config outside the agent's control.
+# [[policy.grants]]
+# repositories = ["acme/api"]
+# approvers = ["alice@example.com"]
+# actions = ["metadata:read", "contents:read", "pulls:read", "issues:read"]

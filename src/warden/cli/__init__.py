@@ -95,6 +95,7 @@ def cmd_slip_issue(cfg, args) -> int:
         raise CliError(f"no signing key for {args.issuer!r} with algorithm {cfg.algorithm!r}; run `warden key new`")
     rules = [*(_parse_deny(d) for d in args.deny), *(_parse_deny(d, tripwire=True) for d in args.tripwire)]
     scope = _checked(build_scope(args.repo, args.preset, args.allow, rules))
+    cfg.policy.check_scope(scope, args.issuer)
     slip = issue_slip(
         args.agent, key, store.load_private_key(cfg.keys_dir, key.kid), scope,
         args.ttl or cfg.default_ttl_seconds, int(time.time()),
@@ -143,6 +144,7 @@ def cmd_slip_approve(cfg, args) -> int:
     scope = requests.request_scope(req)
     extra = tuple(_parse_deny(d, tripwire=True) for d in args.tripwire)  # the approver can only narrow
     scope = _checked(Scope(scope.repos, scope.allow, (*scope.deny, *extra)))
+    cfg.policy.check_scope(scope, args.issuer)
     ttl = args.ttl or req["ttl_seconds"]
     rows = [("agent", req["agent_id"]), ("reason", req.get("reason", "")), ("repos", ", ".join(scope.repos)),
             ("allow", ", ".join(scope.allow)),
@@ -207,7 +209,7 @@ def build_proxy(cfg, token, quiet: bool = False):
         if not quiet:
             log_outcome(outcome)
 
-    enforcer = proxy.Enforcer(cfg.keys_dir, cfg.revocations, pr_base_lookup(cfg.upstream, token))
+    enforcer = proxy.Enforcer(cfg.keys_dir, cfg.revocations, pr_base_lookup(cfg.upstream, token), policy=cfg.policy)
     from warden.proxy.agent_api import AgentAPI
 
     agent_api = AgentAPI(cfg.data_dir, cfg.keys_dir, cfg.receipts_path, cfg.receipt_signer)

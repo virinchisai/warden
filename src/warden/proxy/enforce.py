@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from warden.policy import Policy
 from warden.slips import Decision, Slip, agents, store, verify_slip
 
 from . import routes
@@ -48,7 +49,10 @@ class Enforcer:
         revocations: Path,
         lookup_pr_base: Callable[[str, int], str | None],
         clock: Callable[[], float] = time.time,
+        *,
+        policy: Policy = Policy(),
     ):
+        self.policy = policy
         self.keys_dir = keys_dir
         self.revocations = revocations
         self.lookup_pr_base = lookup_pr_base
@@ -110,11 +114,15 @@ class Enforcer:
             return out(False, "unknown-route", f"{method} {path} is not a known GitHub API route; denied by default", slip=slip)
 
         context = dict(route.context)
-        if route.action == "pulls:merge" and slip.scope.covers_repo(route.repo):
+        permitted = self.policy.permits(route.repo, slip.issuer, route.action)
+        if permitted and route.action == "pulls:merge" and slip.scope.covers_repo(route.repo):
             context["base"] = self._pr_base(route.repo, route.pr_number)
         decision = slip.scope.check(route.repo, route.action, context)
         if decision.tripwire:
             decision = self._trip(slip, decision)
+        elif not permitted:
+            decision = Decision(False, "organization-policy",
+                                f"organization policy denies {route.action} on {route.repo} for {slip.issuer!r}")
         return Outcome(decision, method, path, agent_id, slip, route.action, route.repo, context)
 
     def _trip(self, slip: Slip, decision: Decision) -> Decision:

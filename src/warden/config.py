@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from warden import signer
+from warden.policy import Policy
+from warden.proxy.routes import ACTIONS
 from warden.slips import MAX_TTL_SECONDS
 
 DEFAULT_PATH = "config/warden.toml"
@@ -30,6 +32,7 @@ class Config:
     tls_cert: Path | None = None  # proxy certificate chain
     tls_key: Path | None = None  # proxy private key
     ca_file: Path | None = None  # agent trust bundle for the proxy
+    policy: Policy = Policy()
 
     @property
     def slips_dir(self) -> Path:
@@ -86,6 +89,7 @@ def load(path: str | None = None) -> Config:
         tls_cert=tls_path("tls_cert"),
         tls_key=tls_path("tls_key"),
         ca_file=tls_path("ca_file"),
+        policy=Policy.parse(raw["policy"], ACTIONS) if "policy" in raw else Policy(),
     )
     if cfg.github_app_id and not (cfg.github_installation_id and cfg.github_app_key):
         raise ValueError("[proxy.github_app] needs app_id, installation_id and private_key")

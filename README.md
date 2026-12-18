@@ -4,7 +4,7 @@ Short-lived, signed permission slips for AI security agents, enforced by a proxy
 in front of the GitHub API, with a signed, hash-chained audit log. The signing
 algorithm is a config setting, so it can move to post-quantum without code changes.
 
-Status: milestones 1–4 of 5 (data model, signer, CLI, proxy, receipt log). End-to-end demo comes next.
+Status: MVP complete (milestones 1–5): data model, signer, CLI, proxy, receipt log, end-to-end demo.
 
 ## Setup
 
@@ -17,6 +17,23 @@ uv run pytest -q
 ```
 
 `keys/` and `data/` are created on first use and are gitignored.
+
+## Demo
+
+Runs everything locally against a fake GitHub (`scripts/fake_github.py`); no token or network needed.
+
+```bash
+uv run python scripts/demo.py
+```
+
+It creates keys, has Alice issue a 15-minute slip to `claude-code` for `acme/api` ("open and merge PRs, never merge into main"), then:
+
+1. the agent opens a PR through the proxy: **allowed** (201);
+2. the agent tries to merge it into `main`: **blocked** (403, rule `deny[0]:pulls:merge base=main`), and the merge never reaches GitHub;
+3. `warden receipts verify` passes on the receipt log;
+4. a tampered copy of the log fails verification.
+
+It exits non-zero if any step behaves differently. Output files go to `data/demo/` (wiped each run).
 
 ## CLI
 

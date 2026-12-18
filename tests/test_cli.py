@@ -190,3 +190,19 @@ def test_receipts_list_and_verify(capsys, cfg, tmp_path):
     path.write_text(path.read_text().replace('"deny"', '"allow"'))
     code, out, _ = run(capsys, "--config", cfg, "receipts", "verify")
     assert code == 1 and "FAIL" in out
+
+
+def test_receipts_list_escapes_terminal_control_chars(capsys, cfg, tmp_path):
+    from warden.receipts import ReceiptLog
+    from warden.slips import store
+
+    run(capsys, "--config", cfg, "key", "new", "--owner", "warden-proxy")
+    key = store.find_signing_key(tmp_path / "keys", "warden-proxy", signer.DEFAULT_ALG)
+    log = ReceiptLog(tmp_path / "data" / "receipts.jsonl", key,
+                     store.load_private_key(tmp_path / "keys", key.kid), signer.DEFAULT_DIGEST)
+    log.append({"decision": "deny", "rule": "no-slip", "reason": "r", "slip_id": "", "issuer": "",
+                "agent_id": "evil\x1b[2J\u202e", "method": "GET", "path": "/x", "action": "", "repo": "", "context": {}})
+    log.close()
+    code, out, _ = run(capsys, "--config", cfg, "receipts", "list")
+    assert code == 0 and "\x1b" not in out and "\u202e" not in out
+    assert "evil\\x1b[2J\\u202e" in out

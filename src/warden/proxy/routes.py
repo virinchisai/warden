@@ -38,8 +38,14 @@ def _body(ctx_key, body_key):
     return lambda m, body: {ctx_key: _branch(body.get(body_key))}
 
 
-def _field(key):
-    return lambda m, body: {key: body.get(key) if isinstance(body.get(key), str) else None}
+REVIEW_EVENTS = ("APPROVE", "REQUEST_CHANGES", "COMMENT")
+
+
+def _review_event(m, body):
+    """Upper-cased review event from a closed set; anything else (incl. missing) is unknown -> None."""
+    event = body.get("event")
+    event = event.strip().upper() if isinstance(event, str) else None
+    return {"event": event if event in REVIEW_EVENTS else None}
 
 
 def _path(ctx_key, group):
@@ -58,7 +64,7 @@ _ROUTES = [
     ("PUT", r"/pulls/(?P<pr>\d+)/merge", "pulls:merge", _none),  # base looked up upstream
     ("POST", r"/pulls/\d+/comments", "pulls:comment", _none),
     # A review can APPROVE or REQUEST_CHANGES, so it is not a comment. Deny e.g. 'pulls:review event=APPROVE'.
-    ("POST", r"/pulls/\d+/reviews", "pulls:review", _field("event")),
+    ("POST", r"/pulls/\d+/reviews", "pulls:review", _review_event),
     ("POST", r"/issues", "issues:write", _none),
     ("PATCH", r"/issues/\d+", "issues:write", _none),
     ("POST", r"/issues/\d+/comments", "issues:write", _none),

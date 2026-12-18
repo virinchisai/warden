@@ -117,6 +117,10 @@ def test_percent_encoding_allowed_in_contents_file_path():
 def test_review_event_is_context_and_unknown_when_missing():
     assert m("POST", "/repos/acme/api/pulls/7/reviews", {"event": "APPROVE"}).context == {"event": "APPROVE"}
     assert m("POST", "/repos/acme/api/pulls/7/reviews", {}).context == {"event": None}
+    for odd in ("approve", " Approve "):
+        assert m("POST", "/repos/acme/api/pulls/7/reviews", {"event": odd}).context == {"event": "APPROVE"}
+    for unknown in ("APPROVED", "", 1, ["APPROVE"]):
+        assert m("POST", "/repos/acme/api/pulls/7/reviews", {"event": unknown}).context == {"event": None}
 
 
 def test_pr_update_and_merge_carry_pr_number_for_locking():

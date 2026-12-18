@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import time
+import unicodedata
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,6 +19,14 @@ from warden.slips import Rule, Scope, Slip, issue_slip, new_key, store, verify_s
 
 class CliError(Exception):
     pass
+
+
+def _safe(text: str) -> str:
+    """Escape control and format characters (ANSI escapes, bidi overrides) from untrusted fields."""
+    return "".join(
+        c if unicodedata.category(c) not in ("Cc", "Cf") else (f"\\x{ord(c):02x}" if ord(c) < 0x100 else f"\\u{ord(c):04x}")
+        for c in text
+    )
 
 
 def _ts(t: int) -> str:
@@ -106,7 +115,7 @@ def cmd_slip_inspect(cfg, args) -> int:
             ("status", f"{'VALID' if decision.allowed else 'INVALID'}: {decision.reason}"),
         ]
         for name, value in rows:
-            print(f"{name:<10} {value}")
+            print(_safe(f"{name:<10} {value}"))
     return 0 if decision.allowed else 1
 
 
@@ -177,13 +186,13 @@ def cmd_receipts_list(cfg, args) -> int:
         if args.json:
             print(json.dumps(r.to_dict(), sort_keys=True))
         else:
-            print(f"{r.seq:>5} {_ts(r.ts)} {r.decision.upper():<5} {r.method:<5} {r.action or '-':<15} "
-                  f"{r.repo or '-':<20} {r.rule}  slip={r.slip_id or '-'} issuer={r.issuer or '-'} agent={r.agent_id or '-'}")
+            print(_safe(f"{r.seq:>5} {_ts(r.ts)} {r.decision.upper():<5} {r.method:<5} {r.action or '-':<15} "
+                        f"{r.repo or '-':<20} {r.rule}  slip={r.slip_id or '-'} issuer={r.issuer or '-'} agent={r.agent_id or '-'}"))
     return 0
 
 
 def cmd_receipts_verify(cfg, args) -> int:
-    check = verify_log(cfg.receipts_path, store.load_keyring(cfg.keys_dir))
+    check = verify_log(cfg.receipts_path, store.load_keyring(cfg.keys_dir), cfg.receipt_signer)
     if check.ok:
         print(f"OK: {check.count} receipts verified; head {check.head or '(empty)'}")
         return 0

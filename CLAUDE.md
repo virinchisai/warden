@@ -2,7 +2,7 @@
 
 Crypto-agile, verifiable permissions for AI security agents (Claude Security, Codex Security, Claude Code).
 
-Status: **M4 done (signed hash-chained receipt log + CLI; 151 tests). Awaiting review before M5.**
+Status: **MVP complete: M1–M5 done (154 tests). `uv run python scripts/demo.py` runs the end-to-end demo.**
 
 Run tests: `uv sync && uv run pytest -q`
 
@@ -77,7 +77,7 @@ Actions are abstract names, not HTTP verbs: `contents:read`, `pulls:read`, `pull
 - Agent sends `X-Warden-Slip` (token) and `X-Warden-Agent`. The agent header must equal the slip's `agent_id`; it is a claim, not authentication (agent proof-of-possession is future work).
 - Decision order: slip present, parses, verifies (revocation, key, issuer owns key, signature, lifetime, expiry), agent matches, route known, then scope (repo, deny rules, allow list). Unknown routes (DELETE, /graphql, admin APIs, ...) are denied.
 - Actions: `warden actions` lists them (metadata:read, contents:read/write/objects, pulls:read/create/update/comment/review/merge, issues:read/write). `slip issue` rejects unknown action names.
-- `pulls:review` is separate from `pulls:comment` because a review can APPROVE; its context is `event` (deny e.g. `pulls:review event=APPROVE`).
+- `pulls:review` is separate from `pulls:comment` because a review can APPROVE; its context is `event`, upper-cased and limited to APPROVE / REQUEST_CHANGES / COMMENT (anything else is unknown, so fails closed). Deny e.g. `pulls:review event=APPROVE`.
 - PR update and merge are serialised per PR (lock held from decision to forward), so an agent cannot retarget a PR to `main` between the merge check and the merge. In-process only.
 - Context for deny rules: `base` (PR create/update from body; merge from an upstream lookup of the PR), `branch` (contents writes, git refs, merges). Unknown values are None, so deny rules match (fail closed), and the reason says so.
 - Paths with dot segments, `//`, backslashes or encoded `.`/`/`/`\` are rejected, so the matched path is the path GitHub sees.
@@ -89,10 +89,16 @@ Actions are abstract names, not HTTP verbs: `contents:read`, `pulls:read`, `pull
 
 - `data/receipts.jsonl`, one JSON receipt per line, written and fsynced by the proxy before it forwards (or refuses) a call. Code: `src/warden/receipts/`.
 - `hash` = digest of the canonical payload (which includes `prev_hash`), tagged with its algorithm (`sha256:...`). Signature by the `warden-proxy` key covers payload + hash + alg + kid. Config: `[signing] digest`, `[receipts] signer`.
-- Verify (`warden receipts verify`): seq order, chain link, hash, key known, key alg matches, signature. Reports the first failure and the head hash. Works across a rotation (each receipt names its own algorithms).
+- Verify (`warden receipts verify`): seq order, chain link, hash, key known, key owned by `[receipts] signer` (an approver's key cannot sign receipts), key alg matches, signature. Reports the first failure and the head hash. Works across a rotation (each receipt names its own algorithms).
 - Query: `warden receipts list` with `--slip --agent --issuer --decision --repo --action --limit --json`.
 - One writer per log (exclusive file lock); the proxy refuses to start on a corrupt log.
+- CLI output escapes control and format characters (ANSI escapes, bidi overrides) from agent-supplied fields.
 - Limit: truncating the end leaves a valid shorter chain. Anchor the head hash elsewhere to detect it.
+
+## Demo (milestone 5)
+
+- `scripts/demo.py`: keys, slip, fake GitHub + proxy as subprocesses, PR allowed, merge to main blocked (and never reaches GitHub), receipts verify, tampered copy fails. Exits non-zero on any mismatch; `tests/test_demo.py` runs it.
+- `scripts/fake_github.py`: stub for create/get/merge PR; `GET /_demo/calls` lists what reached it. Not GitHub.
 
 ## Milestones (stop after each for review)
 

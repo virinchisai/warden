@@ -79,8 +79,10 @@ class ReceiptLog:
         self._f.close()  # also releases the lock
 
 
-def verify_log(path: Path, keyring: dict[str, Key]) -> LogCheck:
-    """Check every receipt: order, chain link, hash, signing key and signature."""
+def verify_log(path: Path, keyring: dict[str, Key], signer_owner: str) -> LogCheck:
+    """Check every receipt: order, chain link, hash, signing key and signature.
+    Only keys owned by `signer_owner` (the proxy) may sign receipts; an approver's
+    key in the same keyring must not be able to forge one."""
     path = Path(path)
     if not path.exists():
         return LogCheck(True, 0, "")
@@ -106,6 +108,8 @@ def verify_log(path: Path, keyring: dict[str, Key]) -> LogCheck:
             key = keyring.get(r.kid)
             if key is None:
                 return fail(f"{where}: unknown key {r.kid!r}")
+            if key.owner != signer_owner:
+                return fail(f"{where}: key {r.kid!r} belongs to {key.owner!r}, not receipt signer {signer_owner!r}")
             if key.alg != r.alg:
                 return fail(f"{where}: key algorithm {key.alg!r} does not match receipt algorithm {r.alg!r}")
             if not signer.verify_payload(r.to_dict(), signer.b64d(key.public_key)):

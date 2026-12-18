@@ -24,7 +24,6 @@ def m(method, path, body=None):
         ("POST", "/repos/acme/api/pulls/7/reviews", "pulls:review"),
         ("POST", "/repos/acme/api/issues/7/comments", "issues:write"),
         ("PUT", "/repos/acme/api/contents/README.md", "contents:write"),
-        ("POST", "/repos/acme/api/git/refs", "contents:write"),
         ("PATCH", "/repos/acme/api/git/refs/heads/feature/x", "contents:write"),
         ("POST", "/repos/acme/api/merges", "contents:write"),
         ("POST", "/repos/acme/api/git/blobs", "contents:objects"),
@@ -71,14 +70,14 @@ def test_traversal_and_encoding_tricks_rejected(path):
 
 
 def test_pr_create_context_uses_body_base_and_normalises_ref():
-    assert m("POST", "/repos/acme/api/pulls", {"base": "refs/heads/main"}).context == {"base": "main"}
-    assert m("POST", "/repos/acme/api/pulls", {"base": "dev"}).context == {"base": "dev"}
+    assert m("POST", "/repos/acme/api/pulls", {"base": "refs/heads/main"}).context == {"base": "main", "head": None}
+    assert m("POST", "/repos/acme/api/pulls", {"base": "dev"}).context == {"base": "dev", "head": None}
 
 
 def test_missing_or_bad_body_values_become_unknown():
-    assert m("PUT", "/repos/acme/api/contents/x", {}).context == {"branch": None}
-    assert m("PUT", "/repos/acme/api/contents/x", {"branch": 5}).context == {"branch": None}
-    assert m("POST", "/repos/acme/api/git/refs", {"ref": "refs/tags/v1"}).context == {"branch": None}
+    assert m("PUT", "/repos/acme/api/contents/x", {}).context == {"branch": None, "path": "x"}
+    assert m("PUT", "/repos/acme/api/contents/x", {"branch": 5}).context == {"branch": None, "path": "x"}
+    assert m("POST", "/repos/acme/api/git/refs", {"ref": "refs/tags/v1"}).action == "contents:tag"
 
 
 def test_ref_contexts():
@@ -111,7 +110,7 @@ def test_percent_encoding_outside_contents_rejected(method, path):
 
 def test_percent_encoding_allowed_in_contents_file_path():
     r = m("PUT", "/repos/acme/api/contents/docs/my%20file.md", {"branch": "main"})
-    assert r.action == "contents:write" and r.context == {"branch": "main"}
+    assert r.action == "contents:write" and r.context == {"branch": "main", "path": "docs/my file.md"}
 
 
 def test_review_event_is_context_and_unknown_when_missing():

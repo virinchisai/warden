@@ -195,7 +195,7 @@ def cmd_actions(cfg, args) -> int:
 
 def build_proxy(cfg, token, quiet: bool = False):
     """Proxy server wired to the receipt log. Every decision is receipted before forwarding."""
-    from warden.proxy.server import log_outcome, pr_base_lookup
+    from warden.proxy.server import log_outcome, pr_base_lookup, source_lookup
 
     key = store.find_signing_key(cfg.keys_dir, cfg.receipt_signer, cfg.algorithm)
     if key is None:
@@ -221,7 +221,8 @@ def build_proxy(cfg, token, quiet: bool = False):
 
         return finish if outcome.decision.allowed else None
 
-    enforcer = proxy.Enforcer(cfg.keys_dir, cfg.revocations, pr_base_lookup(cfg.upstream, token), policy=cfg.policy)
+    enforcer = proxy.Enforcer(cfg.keys_dir, cfg.revocations, pr_base_lookup(cfg.upstream, token), policy=cfg.policy,
+                              lookup_source=source_lookup(cfg.upstream, token, cfg.branch_source))
     from warden.proxy.agent_api import AgentAPI
 
     agent_api = AgentAPI(cfg.data_dir, cfg.keys_dir, cfg.receipts_path, cfg.receipt_signer, checkpoint=cfg.checkpoint)

@@ -74,6 +74,23 @@ def pr_base_lookup(upstream: str, token: Token) -> Callable[[str, int], str | No
     return lookup
 
 
+def source_lookup(upstream: str, token: Token, branch: str) -> Callable[[str], str | None]:
+    u = _parse_upstream(upstream)
+
+    def lookup(repo):
+        try:
+            headers = {"Accept": "application/vnd.github+json", "User-Agent": "warden-proxy", **_auth(token)}
+            status, _, raw = _request(u, "GET", f"/repos/{repo}/git/ref/heads/{branch}", headers, None)
+            data = json.loads(raw)
+            if status == 200 and data["ref"] == f"refs/heads/{branch}":
+                return data["object"]["sha"]
+        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+            pass
+        return None
+
+    return lookup
+
+
 class _NoLock:
     def __enter__(self):
         return self

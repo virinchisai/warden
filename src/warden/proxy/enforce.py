@@ -11,6 +11,8 @@ from pathlib import Path
 from warden.policy import Policy
 from warden.slips import Decision, Slip, agents, store, verify_slip
 
+from warden.slips.presets import PATH_GUARDS
+
 from . import routes
 
 
@@ -51,8 +53,10 @@ class Enforcer:
         clock: Callable[[], float] = time.time,
         *,
         policy: Policy = Policy(),
+        lookup_source: Callable[[str], str | None] | None = None,
     ):
         self.policy = policy
+        self.lookup_source = lookup_source
         self.keys_dir = keys_dir
         self.revocations = revocations
         self.lookup_pr_base = lookup_pr_base
@@ -109,7 +113,10 @@ class Enforcer:
         if agent_id != slip.agent_id:
             return out(False, "agent-mismatch", f"slip is for agent {slip.agent_id!r}, request claims {agent_id!r}", slip=slip)
 
-        route = routes.match(method, path, _json_object(body))
+        data = _json_object(body)
+        if data is None:
+            return out(False, "bad-request", "expected an unambiguous JSON object", slip=slip)
+        route = routes.match(method, path, data)
         if route is None:
             return out(False, "unknown-route", f"{method} {path} is not a known GitHub API route; denied by default", slip=slip)
 
@@ -118,6 +125,18 @@ class Enforcer:
         if permitted and route.action == "pulls:merge" and slip.scope.covers_repo(route.repo):
             context["base"] = self._pr_base(route.repo, route.pr_number)
         decision = slip.scope.check(route.repo, route.action, context)
+        if decision.allowed and permitted:
+            for guard in PATH_GUARDS:
+                if guard.matches(route.action, context):
+                    decision = Decision(False, "protected-path", "Tripwire: protected or unknown path", True)
+                    break
+            if route.action in ("contents:branch", "contents:tag"):
+                # Ref creation can publish an arbitrary pre-existing commit. Only
+                # the trusted source head can seed a branch through this route.
+                sha = data.get("sha")
+                if (not self.lookup_source or not isinstance(sha, str) or not sha
+                        or sha != self.lookup_source(route.repo)):
+                    decision = Decision(False, "branch-source", "cannot confirm the trusted branch head")
         if decision.tripwire:
             decision = self._trip(slip, decision)
         elif not permitted:
@@ -148,9 +167,19 @@ class Enforcer:
             return None
 
 
-def _json_object(body: bytes) -> dict:
-    try:
-        data = json.loads(body) if body else {}
-    except ValueError:
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len({k.casefold() for k, _ in pairs}) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return obj
+
+
+def _json_object(body: bytes) -> dict | None:
+    if not body:
         return {}
-    return data if isinstance(data, dict) else {}
+    try:
+        obj = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_object)
+        json.dumps(obj, ensure_ascii=False, allow_nan=False).encode()
+    except (ValueError, RecursionError):
+        return None
+    return obj if isinstance(obj, dict) else None

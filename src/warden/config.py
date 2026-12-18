@@ -1,6 +1,7 @@
 """Config loading. The signing algorithm is a setting, not code."""
 
 import os
+import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,7 @@ class Config:
     proxy_host: str = "127.0.0.1"
     proxy_port: int = 8787
     upstream: str = "https://api.github.com"
+    branch_source: str = "main"
     token_env: str = "GITHUB_TOKEN"  # name of the env var holding the proxy's GitHub token
     receipt_signer: str = "warden-proxy"  # key owner whose key signs receipts
     # GitHub App identity for the proxy. When app_id is set it replaces token_env.
@@ -84,6 +86,7 @@ def load(path: str | None = None) -> Config:
         proxy_host=proxy.get("host", Config.proxy_host),
         proxy_port=proxy.get("port", Config.proxy_port),
         upstream=proxy.get("upstream", Config.upstream),
+        branch_source=proxy.get("branch_source", Config.branch_source),
         token_env=proxy.get("token_env", Config.token_env),
         receipt_signer=receipts.get("signer", Config.receipt_signer),
         github_app_id=str(app.get("app_id", "")),
@@ -95,6 +98,9 @@ def load(path: str | None = None) -> Config:
         policy=Policy.parse(raw["policy"], ACTIONS) if "policy" in raw else Policy(),
         checkpoint=Path(receipts["checkpoint"]) if "checkpoint" in receipts else None,
     )
+    if (not isinstance(cfg.branch_source, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", cfg.branch_source)
+            or {"", ".", ".."} & set(cfg.branch_source.split("/")) or cfg.branch_source.startswith("warden/")):
+        raise ValueError("proxy.branch_source must name a trusted branch outside warden/")
     if cfg.github_app_id and not (cfg.github_installation_id and cfg.github_app_key):
         raise ValueError("[proxy.github_app] needs app_id, installation_id and private_key")
     # Fail at load time, not at first use.

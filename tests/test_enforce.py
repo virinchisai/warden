@@ -115,10 +115,10 @@ def test_expired_slip(env):
     assert "expired" in decide(enforcer, slip, "GET", "/repos/acme/api/contents/x").decision.reason
 
 
-def test_non_json_body_gives_unknown_context(env):
+def test_non_json_body_rejected(env):
     enforcer, slip, _, _ = env
     o = decide(enforcer, slip, "POST", "/repos/acme/api/pulls", b"not json")
-    assert o.context == {"base": None} and o.decision.allowed  # no deny rule on pulls:create
+    assert o.decision.rule == "bad-request" and not o.decision.allowed
 
 
 def test_outcome_log_record_is_explainable(env):

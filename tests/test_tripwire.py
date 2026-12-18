@@ -16,7 +16,7 @@ FIX = build_scope(["acme/api"], "fix")
 @pytest.mark.parametrize("branch,allowed", [("warden/fix-sha1", True), ("warden/a/b", True),
                                             ("main", False), ("feature", False), ("Warden/x", False), (None, False)])
 def test_fix_preset_writes_only_warden_branches(branch, allowed):
-    d = FIX.check("acme/api", "contents:write", {"branch": branch})
+    d = FIX.check("acme/api", "contents:write", {"branch": branch, "path": "src/app.py"})
     assert d.allowed is allowed
     assert d.tripwire is (not allowed)
 
@@ -24,7 +24,7 @@ def test_fix_preset_writes_only_warden_branches(branch, allowed):
 def test_fix_preset_merge_and_approve_trip():
     assert FIX.check("acme/api", "pulls:merge", {"base": "dev"}).tripwire
     assert FIX.check("acme/api", "pulls:review", {"event": "APPROVE"}).tripwire
-    assert FIX.check("acme/api", "pulls:create", {"base": "main"}).allowed
+    assert FIX.check("acme/api", "pulls:create", {"base": "main", "head": "warden/fix"}).allowed
 
 
 def test_plain_deny_does_not_trip():
@@ -81,7 +81,7 @@ def test_enforcer_revokes_on_tripwire(tmp_path):
     enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", lambda r, n: "main", clock=lambda: NOW + 5)
     tok = slip.to_token()
 
-    assert enforcer.decide("POST", "/repos/acme/api/pulls", tok, "claude-code", b'{"base":"main"}').decision.allowed
+    assert enforcer.decide("POST", "/repos/acme/api/pulls", tok, "claude-code", b'{"base":"main","head":"warden/fix"}').decision.allowed
     o = enforcer.decide("PUT", "/repos/acme/api/pulls/1/merge", tok, "claude-code", b"{}")
     assert not o.decision.allowed and o.decision.tripwire and "Tripwire" in o.decision.reason
     assert slip.slip_id in store.load_revoked(tmp_path / "rev.jsonl")

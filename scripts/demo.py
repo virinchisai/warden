@@ -11,6 +11,7 @@ Run: uv run python scripts/demo.py [--workdir data/demo]
 Live against real GitHub (the PR is really opened; the merge is blocked):
   GITHUB_TOKEN=... uv run python scripts/demo.py --live OWNER/REPO --head BRANCH
   BRANCH must exist and differ from main. The token stays in the proxy.
+  As a GitHub App instead of a token: add --app-id ID --installation-id ID --app-key PEM.
 Exits non-zero if any step does not behave as described.
 """
 
@@ -88,13 +89,18 @@ def main() -> int:
     ap.add_argument("--workdir", default=str(ROOT / "data" / "demo"), help="wiped and recreated on each run")
     ap.add_argument("--live", metavar="OWNER/REPO", help="use real GitHub; needs $GITHUB_TOKEN")
     ap.add_argument("--head", default="warden-fix", help="branch to open the PR from")
+    ap.add_argument("--app-id", help="live: act as this GitHub App")
+    ap.add_argument("--installation-id")
+    ap.add_argument("--app-key", help="GitHub App private key (.pem)")
     args = ap.parse_args()
     global REPO
     live = bool(args.live)
     if live:
         REPO = args.live
-        if not os.environ.get("GITHUB_TOKEN"):
-            raise SystemExit("--live needs $GITHUB_TOKEN (used only by the proxy)")
+        if args.app_id and not (args.installation_id and args.app_key):
+            raise SystemExit("--app-id needs --installation-id and --app-key")
+        if not args.app_id and not os.environ.get("GITHUB_TOKEN"):
+            raise SystemExit("--live needs $GITHUB_TOKEN or --app-id (used only by the proxy)")
     work = Path(args.workdir).resolve()
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
@@ -110,6 +116,10 @@ def main() -> int:
                  'upstream = "https://api.github.com"' if live else f'upstream = "http://127.0.0.1:{gh_port}"')
         .replace('token_env = "GITHUB_TOKEN"', 'token_env = "GITHUB_TOKEN"' if live else 'token_env = "WARDEN_DEMO_TOKEN"')
     )
+    if live and args.app_id:
+        with cfg.open("a") as f:
+            f.write(f'\n[proxy.github_app]\napp_id = "{args.app_id}"\ninstallation_id = "{args.installation_id}"\n'
+                    f'private_key = "{Path(args.app_key).resolve()}"\n')
 
     step("1. Keys: Alice approves, the proxy signs receipts")
     warden(cfg, "algorithms")
@@ -157,7 +167,8 @@ def main() -> int:
         if live:
             step(f"6. Agent reads PR #{number} back from GitHub (allowed): still open, not merged")
             status, _, pr = request(proxy_port, "GET", f"/repos/{REPO}/pulls/{number}", slip)
-            print(f"  HTTP {status}  state={pr.get('state')}  merged={pr.get('merged')}  base={pr['base']['ref']}")
+            print(f"  HTTP {status}  state={pr.get('state')}  merged={pr.get('merged')}  base={pr['base']['ref']}"
+                  f"  opened by={pr['user']['login']}")
             expect(status == 200 and pr.get("merged") is False, "PR not merged on GitHub")
         else:
             _, _, calls = request(gh_port, "GET", "/_demo/calls")

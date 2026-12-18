@@ -46,11 +46,15 @@ def _request(u: SplitResult, method: str, path: str, headers: dict, body: bytes 
         conn.close()
 
 
-def _auth(token: str | None) -> dict:
-    return {"Authorization": f"Bearer {token}"} if token else {}
+Token = str | None | Callable[[], str]  # a fixed token, none, or a provider (e.g. GitHub App) called per request
 
 
-def pr_base_lookup(upstream: str, token: str | None) -> Callable[[str, int], str | None]:
+def _auth(token: Token) -> dict:
+    value = token() if callable(token) else token
+    return {"Authorization": f"Bearer {value}"} if value else {}
+
+
+def pr_base_lookup(upstream: str, token: Token) -> Callable[[str, int], str | None]:
     """Return a function giving a PR's base branch from upstream, or None if unknown."""
     u = _parse_upstream(upstream)
 
@@ -82,7 +86,7 @@ def make_server(
     port: int,
     enforcer: Enforcer,
     upstream: str,
-    token: str | None,
+    token: Token,
     on_outcome: Callable[[Outcome], None] = log_outcome,
 ) -> ThreadingHTTPServer:
     """Build (not start) the proxy. `on_outcome` must record every decision; if it
@@ -151,10 +155,10 @@ def make_server(
                 return self._refuse(403, outcome.to_record(), outcome)
 
             headers = {k: self.headers[k] for k in FORWARD_REQUEST_HEADERS if self.headers.get(k)}
-            headers.update(_auth(token))
             try:
+                headers.update(_auth(token))
                 status, resp_headers, resp_body = _request(u, self.command, self.path, headers, body or None)
-            except OSError as e:
+            except (OSError, ValueError) as e:  # ValueError: token provider got a bad response
                 return self._refuse(502, {**outcome.to_record(), "reason": f"upstream error: {e}"}, outcome)
             self._send(status, resp_headers, resp_body, outcome)
 

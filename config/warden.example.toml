@@ -21,6 +21,13 @@ port = 8787
 upstream = "https://api.github.com"   # plain http allowed only for loopback (local stub)
 token_env = "GITHUB_TOKEN"            # env var with the proxy's GitHub token; agents never see it
 
+# Optional: act as a GitHub App instead of a personal token (recommended).
+# GitHub then shows "<app>[bot]" as the actor, and the installation limits the repos.
+# [proxy.github_app]
+# app_id = "123456"
+# installation_id = "7890123"
+# private_key = "keys/github-app.pem"   # keys/ is gitignored; chmod 600
+
 [receipts]
 # Key owner whose newest key (for [signing] algorithm) signs receipts.
 # Create it once: warden key new --owner warden-proxy

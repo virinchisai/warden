@@ -130,7 +130,7 @@ def cmd_actions(cfg, args) -> int:
     return 0
 
 
-def build_proxy(cfg, token: str | None, quiet: bool = False):
+def build_proxy(cfg, token, quiet: bool = False):
     """Proxy server wired to the receipt log. Every decision is receipted before forwarding."""
     from warden.proxy.server import log_outcome, pr_base_lookup
 
@@ -157,9 +157,16 @@ def build_proxy(cfg, token: str | None, quiet: bool = False):
 
 
 def cmd_proxy(cfg, args) -> int:
-    token = os.environ.get(cfg.token_env)
-    if not token:
-        print(f"warning: ${cfg.token_env} is not set; forwarding without a GitHub token", file=sys.stderr)
+    if cfg.github_app_id:
+        from warden.proxy.github_app import GitHubAppToken
+
+        token = GitHubAppToken(cfg.upstream, cfg.github_app_id, cfg.github_installation_id, cfg.github_app_key)
+        token()  # fail at start if the app key or installation is wrong
+        print(f"GitHub identity: app {cfg.github_app_id}, installation {cfg.github_installation_id}", file=sys.stderr)
+    else:
+        token = os.environ.get(cfg.token_env)
+        if not token:
+            print(f"warning: ${cfg.token_env} is not set; forwarding without a GitHub token", file=sys.stderr)
     cfg = dataclasses.replace(cfg, proxy_host=args.host or cfg.proxy_host, proxy_port=args.port or cfg.proxy_port)
     server, log = build_proxy(cfg, token)
     print(f"warden proxy on http://{cfg.proxy_host}:{server.server_port} -> {cfg.upstream}; "

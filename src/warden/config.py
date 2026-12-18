@@ -23,6 +23,10 @@ class Config:
     upstream: str = "https://api.github.com"
     token_env: str = "GITHUB_TOKEN"  # name of the env var holding the proxy's GitHub token
     receipt_signer: str = "warden-proxy"  # key owner whose key signs receipts
+    # GitHub App identity for the proxy. When app_id is set it replaces token_env.
+    github_app_id: str = ""
+    github_installation_id: str = ""
+    github_app_key: Path | None = None  # the app's .pem private key
 
     @property
     def slips_dir(self) -> Path:
@@ -49,6 +53,7 @@ def load(path: str | None = None) -> Config:
     raw = tomllib.loads(p.read_text())
     signing, paths, slips = raw.get("signing", {}), raw.get("paths", {}), raw.get("slips", {})
     proxy, receipts = raw.get("proxy", {}), raw.get("receipts", {})
+    app = proxy.get("github_app", {})
     cfg = Config(
         algorithm=signing.get("algorithm", Config.algorithm),
         digest=signing.get("digest", Config.digest),
@@ -60,7 +65,12 @@ def load(path: str | None = None) -> Config:
         upstream=proxy.get("upstream", Config.upstream),
         token_env=proxy.get("token_env", Config.token_env),
         receipt_signer=receipts.get("signer", Config.receipt_signer),
+        github_app_id=str(app.get("app_id", "")),
+        github_installation_id=str(app.get("installation_id", "")),
+        github_app_key=Path(app["private_key"]) if app.get("private_key") else None,
     )
+    if cfg.github_app_id and not (cfg.github_installation_id and cfg.github_app_key):
+        raise ValueError("[proxy.github_app] needs app_id, installation_id and private_key")
     # Fail at load time, not at first use.
     signer.get_signer(cfg.algorithm)
     signer.digest(b"", cfg.digest)

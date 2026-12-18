@@ -43,7 +43,14 @@ Use a throwaway repo with a branch that differs from `main`. The PR is really op
 GITHUB_TOKEN=... uv run python scripts/demo.py --live OWNER/REPO --head BRANCH --workdir data/demo-live
 ```
 
-Only the proxy gets the token. GitHub credits the token's owner for the PR, so give the proxy its own identity (a GitHub App or bot account) and a token scoped to the test repo.
+Only the proxy gets the token. Better, run the proxy as a GitHub App, so GitHub shows `<app>[bot]` and the installation limits the repos:
+
+```bash
+uv run python scripts/demo.py --live OWNER/REPO --head BRANCH \
+  --app-id APP_ID --installation-id INSTALLATION_ID --app-key keys/github-app.pem
+```
+
+For `warden proxy`, set the same values under `[proxy.github_app]` in the config (see `config/warden.example.toml`).
 
 ## CLI
 

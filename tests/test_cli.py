@@ -3,6 +3,7 @@
 import json
 import os
 import stat
+from pathlib import Path
 
 import pytest
 
@@ -206,3 +207,20 @@ def test_receipts_list_escapes_terminal_control_chars(capsys, cfg, tmp_path):
     code, out, _ = run(capsys, "--config", cfg, "receipts", "list")
     assert code == 0 and "\x1b" not in out and "\u202e" not in out
     assert "evil\\x1b[2J\\u202e" in out
+
+
+def test_github_app_config_needs_all_fields(capsys, tmp_path):
+    cfg = write_config(tmp_path)
+    Path(cfg).write_text(Path(cfg).read_text() + '\n[proxy.github_app]\napp_id = "1"\n')
+    code, _, err = run(capsys, "--config", cfg, "key", "list")
+    assert code != 0 and "installation_id" in err
+
+
+def test_github_app_config_loads(tmp_path):
+    from warden import config as config_mod
+
+    cfg = write_config(tmp_path)
+    Path(cfg).write_text(Path(cfg).read_text() +
+                         '\n[proxy.github_app]\napp_id = 12\ninstallation_id = "34"\nprivate_key = "keys/app.pem"\n')
+    c = config_mod.load(cfg)
+    assert (c.github_app_id, c.github_installation_id, c.github_app_key) == ("12", "34", Path("keys/app.pem"))

@@ -85,6 +85,13 @@ Actions are abstract names, not HTTP verbs: `contents:read`, `pulls:read`, `pull
 - Every outcome goes to `on_outcome` before forwarding (M3: JSON line on stderr; M4: receipt log). If recording fails, the request is refused with 500.
 - Denied calls get 403 with a JSON `warden` record: decision, rule, reason, slip, issuer, agent, action, repo, context. Allowed responses carry `X-Warden-Decision`, `X-Warden-Rule`, `X-Warden-Slip-Id`.
 
+## GitHub App identity
+
+- Optional `[proxy.github_app]` (app_id, installation_id, private_key) replaces `token_env`. `src/warden/proxy/github_app.py` mints installation tokens (1 h) and renews them 5 min early; the RS256 app JWT lives in `src/warden/signer/github_app.py` (algorithm code stays in signer/).
+- If the token provider fails, the proxy refuses with 502; it never forwards without auth.
+- GitHub shows `<app>[bot]` as the actor; the installation's repo selection is a second fence behind the slip.
+- Dev setup: app `warden-proxy-virinchisai` (ID 6277186), installation 194318761 on `virinchisai/warden-demo` only, key at `keys/github-app.pem`.
+
 ## Receipts (milestone 4)
 
 - `data/receipts.jsonl`, one JSON receipt per line, written and fsynced by the proxy before it forwards (or refuses) a call. Code: `src/warden/receipts/`.

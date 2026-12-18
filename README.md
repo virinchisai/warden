@@ -124,6 +124,8 @@ uv run --extra pq python scripts/closed_loop_demo.py
 
 ## 🔌 Use it with your agent
 
+**Remote agents require HTTPS.** Warden allows plain HTTP only on loopback (`localhost`, `127.0.0.1`, or `::1`). The local demos work unchanged. If you used remote HTTP, configure the proxy certificate and the agent's trust settings together before reconnecting. The client never falls back to HTTP after a TLS failure.
+
 <details>
 <summary><b>1. On the Warden host</b> (a separate OS user or machine from the agent)</summary>
 
@@ -132,21 +134,41 @@ uv sync --extra pq
 uv run warden key new --owner you@example.com     # your approver key
 uv run warden key new --owner warden-proxy        # signs the receipts
 uv run warden agent add claude-code               # prints the agent's token, once
-uv run warden proxy                               # holds the only GitHub credential
 ```
 
-Give the proxy a GitHub credential: a GitHub App (recommended, set it under `[proxy.github_app]` in `config/warden.example.toml`) or `$GITHUB_TOKEN`.
+Give the proxy a GitHub App credential (recommended, see `[proxy.github_app]` in [the example config](config/warden.example.toml)) or set `GITHUB_TOKEN` on the proxy host.
+
+For a local agent under a separate OS user, start the proxy with `uv run warden proxy`. It listens on `127.0.0.1:8787` by default.
+
+For remote agents, use a private interface address and a certificate for the DNS name agents will use. In this example, `warden.example.com` resolves to `10.0.0.5` and appears in the certificate's subject alternative names.
+
+```bash
+uv run warden proxy --host 10.0.0.5 --port 8787 \
+  --tls-cert /etc/warden/fullchain.pem --tls-key /etc/warden/server.key
+```
+
+Supply a PEM certificate chain and its matching unencrypted PEM private key. Restrict the key to the proxy service account. The proxy refuses to start on a non-loopback address without both files. Restart the proxy after replacing them. These files are separate from the GitHub App and receipt signing keys.
 
 </details>
 
 <details>
-<summary><b>2. Where the agent runs</b> (it needs only the proxy's address and its token)</summary>
+<summary><b>2. Where the agent runs</b></summary>
+
+Set `WARDEN_AGENT_TOKEN` in the agent's environment using the token from step 1. The single quotes below keep the [environment variable reference](https://code.claude.com/docs/en/mcp#environment-variable-expansion-in-mcpjson) in the project config so the token stays out of the file.
+
+For a proxy on another machine with a private certificate authority (CA), give the agent the **public CA bundle**. Use the same hostname, port and trust settings for `doctor` and `mcp`. Pass a bare hostname or IP address to `--proxy-host`.
 
 ```bash
-export WARDEN_AGENT_TOKEN=wag_...                 # from `warden agent add`
-warden doctor --no-default-paths                  # finds ways around Warden; fix every FAIL
-claude mcp add --scope project warden -e WARDEN_AGENT_TOKEN=$WARDEN_AGENT_TOKEN -- warden mcp --proxy-host <warden-host>
+warden doctor --no-default-paths --proxy-host warden.example.com --ca-file /etc/warden/ca.pem
+claude mcp add --env 'WARDEN_AGENT_TOKEN=${WARDEN_AGENT_TOKEN}' --scope project --transport stdio warden -- \
+  warden mcp --proxy-host warden.example.com --ca-file /etc/warden/ca.pem
 ```
+
+Look for `proxy TLS: verified warden.example.com:8787` and resolve any `FAIL` results before connecting. The TLS probe checks the certificate chain and hostname without sending your agent token. To check agent authentication, call `slip_status` through MCP. A new agent should report `none`.
+
+- **System trust** — Omit `--ca-file` from both commands when the system already trusts the issuer. On a certificate error, check the hostname, expiry, chain and CA bundle.
+- **Same machine** — For the default local HTTP proxy, omit `--proxy-host` and `--ca-file`. Pass `--keys-dir` and `--data-dir` to `doctor` instead of `--no-default-paths` to check the proxy's actual directories. For HTTPS on loopback, pass `--tls` or `--ca-file` to both clients.
+- **Custom port** — Pass `--proxy-port` to both clients if the proxy uses a port other than 8787.
 
 The agent now has these tools:
 - `request_slip`, `slip_status`
@@ -194,7 +216,7 @@ Approving a new slip for an agent replaces its old one, so each agent has exactl
   - a GitHub token is in the environment;
   - `gh` is logged in;
   - the agent can read Warden's files;
-  - the proxy is unreachable.
+  - the proxy is unreachable or its TLS certificate fails verification.
 - Block the agent's direct network access to `api.github.com` for full control. Without a credential, direct access allows only public reads.
 
 </details>
@@ -240,6 +262,15 @@ uv run warden receipts list | verify | export
 
 <details>
 <summary><b>Calling the proxy directly (without MCP)</b></summary>
+
+For a remote proxy, use HTTPS and the same CA bundle as the agent. Omit `--cacert` for a system-trusted issuer.
+
+```bash
+curl --cacert /etc/warden/ca.pem https://warden.example.com:8787/_warden/slip \
+  -H "Authorization: Bearer $WARDEN_AGENT_TOKEN"
+```
+
+For a local HTTP proxy, a request to open a pull request looks like this.
 
 ```bash
 curl -X POST http://127.0.0.1:8787/repos/acme/api/pulls \

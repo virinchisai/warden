@@ -21,6 +21,15 @@ port = 8787
 upstream = "https://api.github.com"   # plain http allowed only for loopback (local stub)
 token_env = "GITHUB_TOKEN"            # env var with the proxy's GitHub token; agents never see it
 
+# Proxy host only. Both PEM files are required when binding outside loopback.
+# Set host above to the server's private address. Keep the key on the server.
+# tls_cert = "/etc/warden/fullchain.pem"
+# tls_key = "/etc/warden/server.key"
+
+# Agent config only. Set host above to the name on the proxy certificate.
+# Remote agents always verify HTTPS. For a private CA, supply its public bundle.
+# ca_file = "/etc/warden/ca.pem"
+
 # Optional: act as a GitHub App instead of a personal token (recommended).
 # GitHub then shows "<app>[bot]" as the actor, and the installation limits the repos.
 # [proxy.github_app]

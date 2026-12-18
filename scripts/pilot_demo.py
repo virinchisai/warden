@@ -74,7 +74,7 @@ def main():
     print("2  Pull request opened on the simulated repository (HTTP 201).")
     print("3  Merge blocked. Warden revoked the slip and refused the next read.")
     print(f"4  Verified {len(evidence['receipts'])} signed receipts offline.")
-    print(f"Open {report}")
+    print(f"Open {os.path.relpath(report)}")
 
 
 if __name__ == "__main__":

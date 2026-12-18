@@ -59,3 +59,13 @@ def test_cli_exit_code(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_test")
     code, out, _ = run(capsys, "--config", cfg, "doctor", "--offline", "--no-default-paths")
     assert code == 1 and "FAIL  GitHub token in environment" in out
+
+
+def test_doctor_checks_the_separate_integrity_directory(tmp_path, capsys):
+    from warden.cli import main
+    from warden.slips.integrity import prepare
+
+    data = tmp_path / "data"
+    root = prepare(data)
+    assert main(["doctor", "--data-dir", str(data), "--offline"]) == 1
+    assert str(root) in capsys.readouterr().out

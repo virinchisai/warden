@@ -17,6 +17,7 @@ __pycache__/
 .coverage.*
 htmlcov/
 .mcp.json
+config/warden.toml
 dist/
 build/
 

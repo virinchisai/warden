@@ -24,11 +24,11 @@ INSTRUCTIONS = """Warden controls this agent's GitHub access. You have no GitHub
 must go through these tools, and each one is checked against a permission slip a human signed.
 1. Call request_slip with the repos, a preset ('fix' = read, push only to warden/* branches, open PRs,
    never merge; 'read' = read only) and a one-line reason. Then tell the human the request_id and
-   the approve command, and wait.
-2. Call slip_status until it says approved.
+   the next step returned by Warden, then wait for their approval.
+2. Call slip_status until the slip is active.
 3. Use read_file, create_branch, write_file, open_pull_request, or github for other REST calls.
 A blocked call returns the rule and reason. Some rules are tripwires: hitting one revokes the slip,
-so do not retry blocked high-risk actions (merging, writing outside warden/*, approving reviews)."""
+so do not retry blocked high-risk actions (merging, changing .github/, writing outside warden/*, approving reviews)."""
 
 MAX_DECODED = 200_000
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")

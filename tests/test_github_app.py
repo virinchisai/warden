@@ -129,7 +129,8 @@ def test_proxy_returns_502_when_token_provider_fails(tmp_path):
                               f"http://127.0.0.1:{upstream.server_port}", broken, lambda o: None, api))
     try:
         status, _, body = call(proxy.server_port, "GET", "/repos/acme/api/pulls", token)
-        assert status == 502 and "token exchange failed" in body["warden"]["reason"]
+        assert status == 502 and "before forwarding" in body["warden"]["reason"]
+        assert "401" not in str(body)
         assert FakeGitHub.calls == []
     finally:
         proxy.shutdown()

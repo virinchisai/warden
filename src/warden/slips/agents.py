@@ -60,7 +60,9 @@ def add_agent(data_dir: Path, agent_id: str, now: int, rotate: bool = False) -> 
 
 
 def is_disabled(data_dir: Path, agent_id: str) -> bool:
-    return load_agents(data_dir).get(agent_id, {}).get("disabled", False)
+    with _lock(data_dir):
+        records = integrity.read(_path(data_dir))
+    return _index(records or b"{}")[1].get(agent_id, False)
 
 
 def enable_agent(data_dir: Path, agent_id: str) -> None:
@@ -80,14 +82,15 @@ def enable_agent(data_dir: Path, agent_id: str) -> None:
 
 @lru_cache(maxsize=4)
 def _index(records):
-    by_algorithm = {}
+    by_algorithm, disabled = {}, {}
     for agent_id, rec in json.loads(records).items():
         digest = rec["token_digest"]
         index = by_algorithm.setdefault(digest.partition(":")[0], {})
         if digest in index:
             raise ValueError("duplicate agent credential")
         index[digest] = (agent_id, rec["disabled"])
-    return by_algorithm
+        disabled[agent_id] = rec["disabled"]
+    return by_algorithm, disabled
 
 
 def authenticate(data_dir: Path, token: str) -> tuple[str | None, str]:
@@ -96,7 +99,7 @@ def authenticate(data_dir: Path, token: str) -> tuple[str | None, str]:
         return None, "missing or malformed agent token"
     with _lock(data_dir):
         records = integrity.read(_path(data_dir))
-    for alg, index in _index(records or b"{}").items():
+    for alg, index in _index(records or b"{}")[0].items():
         match = index.get(signer.digest(token.encode(), alg))
         if match:
             agent_id, disabled = match

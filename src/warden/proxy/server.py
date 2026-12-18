@@ -255,6 +255,8 @@ def make_server(
             if not outcome.decision.allowed:
                 return self._refuse(403, outcome.to_record(), outcome)
             headers = {k: self.headers[k] for k in FORWARD_REQUEST_HEADERS if self.headers.get(k)}
+            if body:
+                headers["Content-Type"] = "application/json"
             state, status, request_id = "not-sent", 0, ""
             error, error_status = "", 502
             try:
@@ -269,7 +271,7 @@ def make_server(
                     request_id = next((v[:128] for k, v in resp_headers if k.lower() == "x-github-request-id"), "")
             except (OSError, ValueError, http.client.HTTPException) as e:
                 if state == "not-sent":
-                    error = f"upstream error: {e}"
+                    error = "upstream authentication or state check failed before forwarding"
                 else:
                     state = "timeout" if isinstance(e, TimeoutError) else "unknown"
                     error = f"upstream {state}. Check GitHub before retrying"

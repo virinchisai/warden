@@ -13,7 +13,7 @@ from pathlib import Path
 
 from warden.receipts import verify_log
 from warden.receipts.checkpoint import anchor_for
-from warden.slips import agents, requests, store
+from warden.slips import agents, integrity, requests, store
 
 PREFIX = "/_warden/"
 _REQ = re.compile(r"/_warden/requests/([0-9a-f]{32})")
@@ -42,7 +42,8 @@ class AgentAPI:
             # Called only after bearer authentication. Do not contact GitHub or reveal local paths.
             try:
                 store.load_revoked(self.data_dir / "revocations.jsonl")
-                if os.access(self.data_dir, os.W_OK) and os.access(self.receipts_path, os.W_OK):
+                if all(os.access(p, os.W_OK) for p in
+                       (self.data_dir, self.receipts_path, integrity.directory(self.data_dir))):
                     return 200, {"status": "ready"}
             except (OSError, ValueError):
                 pass

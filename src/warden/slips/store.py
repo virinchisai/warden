@@ -24,6 +24,9 @@ def _write_private(path: Path, text: str) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    sync_dir(path.parent)
 
 
 def save_key(keys_dir: Path, key: Key, private_key: bytes) -> None:
@@ -160,7 +163,8 @@ def locked(path: Path):
     """Exclusive inter-process lock on `path` (a lock file), for read-modify-write of shared state."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with open(path, "a") as f:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
             yield

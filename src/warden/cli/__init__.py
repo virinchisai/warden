@@ -17,6 +17,7 @@ from warden import proxy, signer
 from warden.receipts import ReceiptLog, read_receipts, verify_log
 from warden.receipts.checkpoint import anchor_for, publish, verify_bundle
 from warden.slips import PRESETS, agents, requests, Rule, Scope, Slip, build_scope, issue_slip, new_key, store, verify_slip
+from warden.slips import integrity
 from warden.transport import listener_host
 
 from . import approval
@@ -326,9 +327,12 @@ def cmd_mcp(cfg, args) -> int:
 def cmd_doctor(cfg, args) -> int:
     from warden.doctor import run_checks
 
-    paths = [Path(p) for p in (args.keys_dir or [])] + [Path(p) for p in (args.data_dir or [])]
-    if not paths and not args.no_default_paths:
-        paths = [cfg.keys_dir, cfg.data_dir]
+    paths = [Path(p) for p in (args.keys_dir or [])]
+    data_paths = [Path(p) for p in (args.data_dir or [])]
+    if not paths and not data_paths and not args.no_default_paths:
+        paths, data_paths = [cfg.keys_dir], [cfg.data_dir]
+    paths.extend(data_paths)
+    paths.extend(integrity.directory(path) for path in data_paths)
     results = run_checks(dict(os.environ), paths, (args.proxy_host or cfg.proxy_host, args.proxy_port or cfg.proxy_port),
                          network=not args.offline, **_agent_tls(cfg, args))
     for level, check, detail in results:

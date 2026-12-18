@@ -12,6 +12,7 @@ HARDWARE_TYPES = {"sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.
 SOFTWARE_TYPES = {"ssh-ed25519", "ecdsa-sha2-nistp256"}
 
 
+@lru_cache(maxsize=64)
 def public_key(raw: bytes, hardware: bool = False) -> bytes:
     """Reduce a single public key line to type and base64 material, without options."""
     fields = raw.strip().split(maxsplit=2)
@@ -24,7 +25,12 @@ def public_key(raw: bytes, hardware: bool = False) -> bytes:
     blob = base64.b64decode(material, validate=True)
     if blob[:4] != len(name).to_bytes(4) or blob[4:4 + len(name)] != name:
         raise ValueError("invalid approval key")
-    return name + b" " + material
+    key = name + b" " + material
+    try:
+        subprocess.run(["ssh-keygen", "-l", "-f", "-"], input=key + b"\n", capture_output=True, check=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("cannot validate approval key with ssh-keygen") from exc
+    return key
 
 
 def sign(key_path: Path, message: bytes) -> bytes:

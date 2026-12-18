@@ -85,3 +85,32 @@ def test_concurrent_pending_requests_are_bounded(tmp_path):
 
     with ThreadPoolExecutor(8) as pool:
         assert sum(bool(r) for r in pool.map(request, range(25))) == requests.MAX_PENDING_PER_AGENT
+
+
+def test_security_key_enrollment_validates_key_material():
+    import base64
+
+    from warden.signer import ssh
+
+    name = b"sk-ssh-ed25519@openssh.com"
+    incomplete = name + b" " + base64.b64encode(len(name).to_bytes(4) + name)
+    with pytest.raises(ValueError, match="validate approval key"):
+        ssh.public_key(incomplete, hardware=True)
+
+
+def test_hardware_verifier_requires_user_verification(monkeypatch):
+    from pathlib import Path
+
+    from warden.signer import ssh
+
+    checked = []
+
+    def check(command, **kwargs):
+        options = Path(command[command.index("-f") + 1]).read_text()
+        checked.append(options)
+        return subprocess.CompletedProcess(command, 1)
+
+    monkeypatch.setattr(ssh, "public_key", lambda key: key)
+    monkeypatch.setattr(ssh.subprocess, "run", check)
+    assert not ssh.verify(b"sk-ssh-ed25519@openssh.com placeholder", b"test", b"invalid")
+    assert checked[0].startswith("approver verify-required ")

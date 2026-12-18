@@ -5,7 +5,7 @@
 
 **Product.** Warden becomes an MCP server that agents discover and call. An agent asks for a scoped, short-lived **permission slip**. A human approves it with one command. The agent then makes every GitHub call through Warden's MCP tools. Warden enforces the slip with deny-by-default rules that understand GitHub (for example, a merge rule checks the PR's real base branch). Every allowed or blocked call becomes a signed, hash-chained **receipt** naming the approving human. Signatures are crypto-agile, with a hybrid post-quantum option.
 
-| a16z Big Ideas 2027 theme | Feature in the first release |
+|  Big Ideas 2027 theme | Feature in the first release |
 |---|---|
 | Upgradable cryptography ([Abraham & Thaler](https://a16z.com/newsletter/big-ideas-2027-part-2/)) | New `ed25519+ml-dsa-65` hybrid signer, selected by config, for the artifacts that last: approver keys and receipts, which are audit evidence kept for years. Slips live for minutes, so post-quantum matters little there. Every record carries its algorithm and key ID, so old and new keys coexist ([NIST CSWP 39](https://nvlpubs.nist.gov/nistpubs/CSWP/NIST.CSWP.39.pdf)). |
 | Verifiable permissions for agents ([Crowley](https://a16z.com/newsletter/big-ideas-2027-part-1/)) | Slips anyone can verify offline: who authorized, what scope, until when, revoked or not. They work across organizations with only the issuer's public key. |

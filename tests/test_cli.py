@@ -109,6 +109,13 @@ def test_issue_rejects_bad_deny_rule(capsys, cfg):
     assert code != 0 and "deny" in err
 
 
+def test_issue_rejects_unknown_action(capsys, cfg):
+    new_key(capsys, cfg)
+    code, _, err = run(capsys, "--config", cfg, "slip", "issue", "--issuer", "alice@example.com",
+                       "--agent", "a", "--repo", "acme/api", "--allow", "pulls:craete")
+    assert code != 0 and "pulls:craete" in err
+
+
 def test_revoke_then_inspect_invalid(capsys, cfg):
     new_key(capsys, cfg)
     token = issue(capsys, cfg)

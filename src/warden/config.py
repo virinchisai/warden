@@ -18,6 +18,10 @@ class Config:
     keys_dir: Path = Path("keys")  # relative paths resolve against the working directory
     data_dir: Path = Path("data")
     default_ttl_seconds: int = 3600
+    proxy_host: str = "127.0.0.1"
+    proxy_port: int = 8787
+    upstream: str = "https://api.github.com"
+    token_env: str = "GITHUB_TOKEN"  # name of the env var holding the proxy's GitHub token
 
     @property
     def slips_dir(self) -> Path:
@@ -39,12 +43,17 @@ def load(path: str | None = None) -> Config:
         return Config()
     raw = tomllib.loads(p.read_text())
     signing, paths, slips = raw.get("signing", {}), raw.get("paths", {}), raw.get("slips", {})
+    proxy = raw.get("proxy", {})
     cfg = Config(
         algorithm=signing.get("algorithm", Config.algorithm),
         digest=signing.get("digest", Config.digest),
         keys_dir=Path(paths.get("keys_dir", Config.keys_dir)),
         data_dir=Path(paths.get("data_dir", Config.data_dir)),
         default_ttl_seconds=slips.get("default_ttl_seconds", Config.default_ttl_seconds),
+        proxy_host=proxy.get("host", Config.proxy_host),
+        proxy_port=proxy.get("port", Config.proxy_port),
+        upstream=proxy.get("upstream", Config.upstream),
+        token_env=proxy.get("token_env", Config.token_env),
     )
     # Fail at load time, not at first use.
     signer.get_signer(cfg.algorithm)

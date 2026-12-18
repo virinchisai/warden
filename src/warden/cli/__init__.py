@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import sys
 import time
 from dataclasses import asdict
@@ -9,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from warden import config as config_mod
-from warden import signer
+from warden import proxy, signer
 from warden.slips import Rule, Scope, Slip, issue_slip, new_key, store, verify_slip
 
 
@@ -71,6 +72,9 @@ def cmd_slip_issue(cfg, args) -> int:
     if key is None:
         raise CliError(f"no signing key for {args.issuer!r} with algorithm {cfg.algorithm!r}; run `warden key new`")
     scope = Scope(tuple(args.repo), tuple(args.allow), tuple(_parse_deny(d) for d in args.deny))
+    unknown = sorted({*scope.allow, *(r.action for r in scope.deny)} - set(proxy.ACTIONS))
+    if unknown:
+        raise CliError(f"unknown action(s) {', '.join(unknown)}; known: {', '.join(proxy.ACTIONS)}")
     slip = issue_slip(
         args.agent, key, store.load_private_key(cfg.keys_dir, key.kid), scope,
         args.ttl or cfg.default_ttl_seconds, int(time.time()),
@@ -110,12 +114,42 @@ def cmd_slip_revoke(cfg, args) -> int:
     return 0
 
 
+def cmd_actions(cfg, args) -> int:
+    print("\n".join(proxy.ACTIONS))
+    return 0
+
+
+def cmd_proxy(cfg, args) -> int:
+    token = os.environ.get(cfg.token_env)
+    if not token:
+        print(f"warning: ${cfg.token_env} is not set; forwarding without a GitHub token", file=sys.stderr)
+    from warden.proxy.server import pr_base_lookup
+
+    enforcer = proxy.Enforcer(cfg.keys_dir, cfg.revocations, pr_base_lookup(cfg.upstream, token))
+    host, port = args.host or cfg.proxy_host, args.port or cfg.proxy_port
+    server = proxy.make_server(host, port, enforcer, cfg.upstream, token)
+    print(f"warden proxy on http://{host}:{server.server_port} -> {cfg.upstream}", file=sys.stderr, flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="warden", description="Verifiable permission slips for AI agents.")
     p.add_argument("--config", help=f"config file (default: $WARDEN_CONFIG or {config_mod.DEFAULT_PATH})")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("algorithms", help="list signing algorithms").set_defaults(fn=cmd_algorithms)
+    sub.add_parser("actions", help="list actions a slip can allow or deny").set_defaults(fn=cmd_actions)
+
+    px = sub.add_parser("proxy", help="run the GitHub API proxy")
+    px.add_argument("--host")
+    px.add_argument("--port", type=int)
+    px.set_defaults(fn=cmd_proxy)
 
     key = sub.add_parser("key", help="manage signing keys").add_subparsers(dest="key_cmd", required=True)
     kn = key.add_parser("new", help="generate a key for a human approver (uses configured algorithm)")

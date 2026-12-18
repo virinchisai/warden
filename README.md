@@ -4,7 +4,7 @@ Short-lived, signed permission slips for AI security agents, enforced by a proxy
 in front of the GitHub API, with a signed, hash-chained audit log. The signing
 algorithm is a config setting, so it can move to post-quantum without code changes.
 
-Status: milestones 1–2 of 5 (data model, signer, CLI). Proxy, receipt log and demo come next.
+Status: milestones 1–3 of 5 (data model, signer, CLI, proxy). Receipt log and demo come next.
 
 ## Setup
 
@@ -35,6 +35,24 @@ uv run warden slip revoke <slip_id> --by alice@example.com --reason "task done"
 ```
 
 Config is read from `--config`, then `$WARDEN_CONFIG`, then `config/warden.toml`.
+
+## Proxy
+
+```bash
+export GITHUB_TOKEN=...        # the proxy's token; agents never see it
+uv run warden proxy            # listens on 127.0.0.1:8787 by default
+uv run warden actions          # actions a slip can allow or deny
+```
+
+Point the agent's GitHub API base URL at the proxy and send two headers:
+
+```bash
+curl -X POST http://127.0.0.1:8787/repos/acme/api/pulls \
+  -H "X-Warden-Slip: $SLIP" -H "X-Warden-Agent: claude-code" \
+  -d '{"title":"Fix","head":"fix","base":"main"}'
+```
+
+Blocked calls return 403 with a JSON `warden` object naming the slip, rule and reason.
 
 ## Rotating the signing algorithm
 

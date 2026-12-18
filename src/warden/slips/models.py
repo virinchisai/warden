@@ -78,17 +78,19 @@ class Scope:
     def check(self, repo: str, action: str, context: dict | None = None) -> Decision:
         """Deny by default. Order: repo scope, then deny rules, then allow list."""
         context = context or {}
-        if not self._repo_in_scope(repo):
+        if not self.covers_repo(repo):
             return Decision(False, "repo-not-in-scope", f"repo {repo!r} is not in slip scope {list(self.repos)}")
         for i, rule in enumerate(self.deny):
             if rule.matches(action, context):
                 rid = f"deny[{i}]:{rule.describe()}"
-                return Decision(False, rid, f"{action} on {repo} denied by rule {rule.describe()!r}")
+                unknown = sorted(k for k in rule.when if context.get(k) is None)
+                note = f" ({', '.join(unknown)} unknown, treated as matching)" if unknown else ""
+                return Decision(False, rid, f"{action} on {repo} denied by rule {rule.describe()!r}{note}")
         if action in self.allow:
             return Decision(True, f"allow:{action}", f"{action} on {repo} is allowed by slip")
         return Decision(False, "default-deny", f"{action} is not in the slip's allow list")
 
-    def _repo_in_scope(self, repo: str) -> bool:
+    def covers_repo(self, repo: str) -> bool:
         owner, _, name = repo.lower().partition("/")
         if not owner or not name or "/" in name:
             return False

@@ -66,7 +66,8 @@ def test_deny_constraint_not_matching_falls_through_to_allow():
 def test_deny_fails_closed_when_context_unknown():
     # Proxy could not find the PR's base branch: treat it as the denied value.
     assert not SCOPE.check("acme/api", "pulls:merge").allowed
-    assert not SCOPE.check("acme/api", "pulls:merge", {"base": None}).allowed
+    d = SCOPE.check("acme/api", "pulls:merge", {"base": None})
+    assert not d.allowed and "base unknown" in d.reason
 
 
 def test_unconditional_deny_rule():

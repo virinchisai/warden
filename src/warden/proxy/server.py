@@ -1,0 +1,137 @@
+"""HTTP proxy in front of the GitHub REST API.
+
+The agent sends its slip in X-Warden-Slip and its ID in X-Warden-Agent. The proxy
+decides, records the outcome, then forwards allowed calls with the proxy's own
+GitHub token. The agent's Authorization header is never forwarded.
+"""
+
+import http.client
+import json
+import sys
+from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import SplitResult, urlsplit
+
+from .enforce import Enforcer, Outcome
+
+MAX_BODY_BYTES = 10 * 1024 * 1024
+TIMEOUT_SECONDS = 30
+# Only these request headers reach GitHub; everything else (Authorization, X-Warden-*,
+# Cookie, method overrides, hop-by-hop) is dropped.
+FORWARD_REQUEST_HEADERS = ("Accept", "Content-Type", "User-Agent", "X-GitHub-Api-Version", "If-None-Match", "If-Modified-Since")
+DROP_RESPONSE_HEADERS = {"connection", "keep-alive", "transfer-encoding", "content-length", "proxy-authenticate", "upgrade"}
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+
+
+def _parse_upstream(upstream: str) -> SplitResult:
+    u = urlsplit(upstream)
+    if u.scheme not in ("https", "http") or not u.hostname:
+        raise ValueError(f"upstream must be an http(s) URL: {upstream!r}")
+    if u.scheme == "http" and u.hostname not in LOOPBACK:
+        raise ValueError(f"refusing plain-http upstream {upstream!r}: the GitHub token would travel unencrypted")
+    return u
+
+
+def _request(u: SplitResult, method: str, path: str, headers: dict, body: bytes | None):
+    conn_cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(u.hostname, u.port, timeout=TIMEOUT_SECONDS)
+    try:
+        conn.request(method, u.path.rstrip("/") + path, body=body, headers=headers)
+        resp = conn.getresponse()
+        return resp.status, resp.getheaders(), resp.read()
+    finally:
+        conn.close()
+
+
+def _auth(token: str | None) -> dict:
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def pr_base_lookup(upstream: str, token: str | None) -> Callable[[str, int], str | None]:
+    """Return a function giving a PR's base branch from upstream, or None if unknown."""
+    u = _parse_upstream(upstream)
+
+    def lookup(repo: str, number: int) -> str | None:
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "warden-proxy", **_auth(token)}
+        status, _, body = _request(u, "GET", f"/repos/{repo}/pulls/{number}", headers, None)
+        if status != 200:
+            return None
+        ref = json.loads(body).get("base", {}).get("ref")
+        return ref if isinstance(ref, str) else None
+
+    return lookup
+
+
+def log_outcome(outcome: Outcome) -> None:
+    print(json.dumps(outcome.to_record()), file=sys.stderr, flush=True)
+
+
+def make_server(
+    host: str,
+    port: int,
+    enforcer: Enforcer,
+    upstream: str,
+    token: str | None,
+    on_outcome: Callable[[Outcome], None] = log_outcome,
+) -> ThreadingHTTPServer:
+    """Build (not start) the proxy. `on_outcome` must record every decision; if it
+    raises, the request is refused, so nothing is forwarded unrecorded."""
+    u = _parse_upstream(upstream)
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "warden-proxy"
+
+        def log_message(self, fmt, *args):  # decisions are logged by on_outcome instead
+            pass
+
+        def _send(self, status: int, headers, body: bytes, outcome: Outcome | None = None):
+            self.send_response(status)
+            for k, v in headers:
+                if k.lower() not in DROP_RESPONSE_HEADERS:
+                    self.send_header(k, v)
+            if outcome is not None:
+                self.send_header("X-Warden-Decision", "allow" if outcome.decision.allowed else "deny")
+                self.send_header("X-Warden-Rule", outcome.decision.rule)
+                if outcome.slip:
+                    self.send_header("X-Warden-Slip-Id", outcome.slip.slip_id)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _refuse(self, status: int, record: dict, outcome: Outcome | None = None):
+            body = json.dumps({"message": "Blocked by Warden", "warden": record}).encode()
+            self._send(status, [("Content-Type", "application/json")], body, outcome)
+
+        def _handle(self):
+            if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+                return self._refuse(411, {"decision": "deny", "rule": "bad-request", "reason": "chunked bodies not supported"})
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if not 0 <= length <= MAX_BODY_BYTES:
+                return self._refuse(413, {"decision": "deny", "rule": "bad-request", "reason": "missing, bad or too large Content-Length"})
+            body = self.rfile.read(length)
+
+            outcome = enforcer.decide(
+                self.command, self.path, self.headers.get("X-Warden-Slip"), self.headers.get("X-Warden-Agent"), body
+            )
+            try:
+                on_outcome(outcome)
+            except Exception as e:
+                record = {**outcome.to_record(), "decision": "deny", "reason": f"decision could not be recorded: {e}"}
+                return self._refuse(500, record, outcome)
+            if not outcome.decision.allowed:
+                return self._refuse(403, outcome.to_record(), outcome)
+
+            headers = {k: self.headers[k] for k in FORWARD_REQUEST_HEADERS if self.headers.get(k)}
+            headers.update(_auth(token))
+            try:
+                status, resp_headers, resp_body = _request(u, self.command, self.path, headers, body or None)
+            except OSError as e:
+                return self._refuse(502, {**outcome.to_record(), "reason": f"upstream error: {e}"}, outcome)
+            self._send(status, resp_headers, resp_body, outcome)
+
+        do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _handle
+
+    return ThreadingHTTPServer((host, port), Handler)

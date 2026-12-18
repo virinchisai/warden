@@ -2,7 +2,7 @@
 
 Crypto-agile, verifiable permissions for AI security agents (Claude Security, Codex Security, Claude Code).
 
-Status: **M2 done (CLI: keys, issue, inspect, revoke; config; 68 tests). Awaiting review before M3.**
+Status: **M3 done (GitHub API proxy; 126 tests). Awaiting review before M4.**
 
 Run tests: `uv sync && uv run pytest -q`
 
@@ -71,12 +71,17 @@ Actions are abstract names, not HTTP verbs: `contents:read`, `pulls:read`, `pull
 - Slips: saved to `data/slips/<id>.json`; token = unpadded base64url of canonical JSON (for `X-Warden-Slip`).
 - Revocations: `data/revocations.jsonl`, append-only, unsigned (MVP). A corrupt file fails closed.
 
-## Proxy behaviour (milestone 3)
+## Proxy (milestone 3)
 
-- Agent sends its slip in a header (`X-Warden-Slip`). The proxy holds the real GitHub token; the agent never sees it.
-- Checks per call: signature valid, key known, not expired, not revoked, agent matches, repo in scope, action allowed and not denied.
-- For merge, the proxy looks up the PR's base branch upstream before deciding, so "never merge to main" is enforced on the real target.
-- Upstream URL is config, so the demo can run against a local GitHub stub with no real token.
+- `warden proxy` (config `[proxy]`: host, port, upstream, token_env). Code: `src/warden/proxy/` = `routes.py` (route table), `enforce.py` (decision), `server.py` (HTTP).
+- Agent sends `X-Warden-Slip` (token) and `X-Warden-Agent`. The agent header must equal the slip's `agent_id`; it is a claim, not authentication (agent proof-of-possession is future work).
+- Decision order: slip present, parses, verifies (revocation, key, issuer owns key, signature, lifetime, expiry), agent matches, route known, then scope (repo, deny rules, allow list). Unknown routes (DELETE, /graphql, admin APIs, ...) are denied.
+- Actions: `warden actions` lists them (metadata:read, contents:read/write/objects, pulls:read/create/update/comment/merge, issues:read/write). `slip issue` rejects unknown action names.
+- Context for deny rules: `base` (PR create/update from body; merge from an upstream lookup of the PR), `branch` (contents writes, git refs, merges). Unknown values are None, so deny rules match (fail closed), and the reason says so.
+- Paths with dot segments, `//`, backslashes or encoded `.`/`/`/`\` are rejected, so the matched path is the path GitHub sees.
+- Forwarding: only whitelisted request headers go upstream; the agent's `Authorization` is dropped and replaced by the proxy's token. Plain-http upstream only for loopback. Bodies over 10 MiB or chunked are refused.
+- Every outcome goes to `on_outcome` before forwarding (M3: JSON line on stderr; M4: receipt log). If recording fails, the request is refused with 500.
+- Denied calls get 403 with a JSON `warden` record: decision, rule, reason, slip, issuer, agent, action, repo, context. Allowed responses carry `X-Warden-Decision`, `X-Warden-Rule`, `X-Warden-Slip-Id`.
 
 ## Milestones (stop after each for review)
 

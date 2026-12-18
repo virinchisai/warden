@@ -14,3 +14,9 @@ data_dir = "data"
 
 [slips]
 default_ttl_seconds = 3600   # max 86400
+
+[proxy]
+host = "127.0.0.1"
+port = 8787
+upstream = "https://api.github.com"   # plain http allowed only for loopback (local stub)
+token_env = "GITHUB_TOKEN"            # env var with the proxy's GitHub token; agents never see it

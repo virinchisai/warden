@@ -5,6 +5,7 @@ no keys. The proxy picks the agent's active slip for each GitHub call.
 """
 
 import json
+import os
 import re
 import time
 from collections.abc import Callable
@@ -36,6 +37,15 @@ class AgentAPI:
     def handle(self, method: str, path: str, agent_id: str, body: bytes) -> tuple[int, dict]:
         now = int(self.clock())
         path = path.split("?", 1)[0]
+        if method == "GET" and path == "/_warden/health":
+            # Called only after bearer authentication. Do not contact GitHub or reveal local paths.
+            try:
+                store.load_revoked(self.data_dir / "revocations.jsonl")
+                if os.access(self.data_dir, os.W_OK) and os.access(self.receipts_path, os.W_OK):
+                    return 200, {"status": "ready"}
+            except (OSError, ValueError):
+                pass
+            return 503, {"status": "unavailable"}
         try:
             if method == "POST" and path == "/_warden/requests":
                 data = json.loads(body or b"{}")

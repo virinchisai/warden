@@ -124,6 +124,8 @@ uv run --extra pq python scripts/closed_loop_demo.py
 
 ## 🔌 Use it with your agent
 
+For a team pilot, follow the [Linux deployment guide](docs/deployment.md) with [a systemd service](deploy/warden.service), [GitHub App and policy settings](deploy/warden.toml), health checks and a recovery procedure.
+
 **Remote agents require HTTPS.** Warden allows plain HTTP only on loopback (`localhost`, `127.0.0.1`, or `::1`). The local demos work unchanged. If you used remote HTTP, configure the proxy certificate and the agent's trust settings together before reconnecting. The client never falls back to HTTP after a TLS failure.
 
 <details>

@@ -1,0 +1,30 @@
+# Copy to /etc/warden/warden.toml and replace every example identity and address.
+[paths]
+keys_dir = "/etc/warden/keys"
+data_dir = "/var/lib/warden"
+
+[slips]
+default_ttl_seconds = 900
+
+[proxy]
+host = "10.0.0.5"
+port = 8787
+tls_cert = "/etc/warden/fullchain.pem"
+tls_key = "/etc/warden/server.key"
+upstream = "https://api.github.com"
+
+[proxy.github_app]
+app_id = "REPLACE_WITH_APP_ID"
+installation_id = "REPLACE_WITH_INSTALLATION_ID"
+private_key = "/etc/warden/github-app.pem"
+
+[receipts]
+signer = "warden-proxy"
+# After the first export, mount an independently retained checkpoint read-only.
+# checkpoint = "/etc/warden/trusted/latest.json"
+
+[[policy.grants]]
+repositories = ["acme/api"]
+approvers = ["alice@example.com"]
+actions = ["metadata:read", "contents:read", "contents:objects", "contents:write",
+           "pulls:read", "pulls:create", "issues:read"]

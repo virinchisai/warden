@@ -4,6 +4,7 @@ import argparse
 import dataclasses
 import json
 import os
+import signal
 import sys
 import time
 import unicodedata
@@ -213,6 +214,11 @@ def build_proxy(cfg, token, quiet: bool = False):
     try:
         server = proxy.make_server(cfg.proxy_host, cfg.proxy_port, enforcer, cfg.upstream, token, record, agent_api,
                                    tls_cert=cfg.tls_cert, tls_key=cfg.tls_key)
+        try:
+            enforcer.start()
+        except Exception:
+            server.server_close()
+            raise
     except Exception:
         log.close()
         raise
@@ -239,13 +245,20 @@ def cmd_proxy(cfg, args) -> int:
     address = f"[{host}]" if ":" in host else host
     print(f"warden proxy on {scheme}://{address}:{server.server_port} -> {cfg.upstream}; "
           f"receipts -> {cfg.receipts_path}", file=sys.stderr, flush=True)
+    def terminate(*_):
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGTERM, terminate)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
-        log.close()
+        signal.signal(signal.SIGTERM, previous)
+        try:
+            server.server_close()
+        finally:
+            log.close()
     return 0
 
 

@@ -38,7 +38,10 @@ def verify_slip(slip: Slip, keyring: dict[str, Key], now: int, revoked: set[str]
 
     if slip.slip_id in revoked:
         return deny("slip has been revoked")
-    cutoff = getattr(revoked, "agents", {}).get(slip.agent_id)
+    cutoffs = getattr(revoked, "agents", {})
+    if slip.issued_at <= cutoffs.get("*", -1):
+        return deny("slip revoked during proxy recovery")
+    cutoff = cutoffs.get(slip.agent_id)
     if cutoff is not None and slip.issued_at <= cutoff:
         return deny(f"agent {slip.agent_id!r} hit a tripwire; every slip it got until then is revoked")
     key = keyring.get(slip.kid)

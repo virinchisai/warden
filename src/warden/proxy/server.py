@@ -110,6 +110,12 @@ def make_server(
 
     class Server(ThreadingHTTPServer):
         address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        daemon_threads = False  # drain in-flight requests before marking a clean shutdown
+
+        def server_close(self):
+            super().server_close()
+            if enforcer is not None:
+                enforcer.close()
 
         def process_request_thread(self, request, client_address):
             # A slow handshake must not block acceptance of other connections.
@@ -161,6 +167,16 @@ def make_server(
             self._send(status, [("Content-Type", "application/json")], body, outcome)
 
         def _handle(self):
+            if enforcer.halted.is_set():
+                return self._refuse(503, {"decision": "deny", "rule": "storage-failure", "reason": "proxy halted"})
+            try:
+                self._dispatch()
+            except (OSError, ValueError, KeyError, TypeError):
+                self.close_connection = True
+                return self._refuse(503, {"decision": "deny", "rule": "storage-failure",
+                                          "reason": "could not verify local state"})
+
+        def _dispatch(self):
             if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
                 return self._refuse(411, {"decision": "deny", "rule": "bad-request", "reason": "chunked bodies not supported"})
             try:
@@ -198,6 +214,8 @@ def make_server(
                 return self._refuse(500, record, outcome)
             if not outcome.decision.allowed:
                 return self._refuse(403, outcome.to_record(), outcome)
+            if enforcer.halted.is_set():
+                return self._refuse(503, {"decision": "deny", "rule": "storage-failure", "reason": "proxy halted"})
 
             headers = {k: self.headers[k] for k in FORWARD_REQUEST_HEADERS if self.headers.get(k)}
             try:

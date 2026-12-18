@@ -40,6 +40,7 @@ def _save(data_dir: Path, agents: dict) -> None:
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
+    store.sync_dir(path.parent)
 
 
 def _lock(data_dir: Path):
@@ -56,7 +57,8 @@ def add_agent(data_dir: Path, agent_id: str, now: int, rotate: bool = False) -> 
         if agent_id in agents and not rotate:
             raise ValueError(f"agent {agent_id!r} exists; use --rotate for a new token")
         disabled = agents.get(agent_id, {}).get("disabled", False)  # rotating never re-enables a killed agent
-        agents[agent_id] = {"token_digest": signer.digest(token.encode()), "created_at": now, "disabled": disabled}
+        agents[agent_id] = {**agents.get(agent_id, {}), "token_digest": signer.digest(token.encode()),
+                            "created_at": now, "disabled": disabled}
         _save(data_dir, agents)
     return token
 
@@ -71,7 +73,12 @@ def enable_agent(data_dir: Path, agent_id: str) -> None:
         agents = load_agents(data_dir)
         if agent_id not in agents:
             raise ValueError(f"no such agent {agent_id!r}")
-        agents[agent_id]["disabled"] = False
+        record = agents[agent_id]
+        if "disabled_at" in record:
+            revoked = store.load_revoked(Path(data_dir) / "revocations.jsonl")
+            if revoked.agents.get(agent_id, -1) < record["disabled_at"]:
+                raise ValueError("revocation incomplete: repeat agent disable before enabling")
+        record["disabled"] = False
         _save(data_dir, agents)
 
 
@@ -94,5 +101,6 @@ def disable_agent(data_dir: Path, revocations: Path, agent_id: str, by: str, rea
         if agent_id not in agents:
             raise ValueError(f"no such agent {agent_id!r}")
         agents[agent_id]["disabled"] = True
+        agents[agent_id]["disabled_at"] = now
         _save(data_dir, agents)
-    store.revoke(revocations, f"agent:{agent_id}", by, reason or "agent disabled", now, agent_id)
+        store.revoke(revocations, f"agent:{agent_id}", by, reason or "agent disabled", now, agent_id)

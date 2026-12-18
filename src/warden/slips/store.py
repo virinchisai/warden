@@ -55,6 +55,15 @@ def save_slip(slips_dir: Path, slip: Slip) -> Path:
     return path
 
 
+def sync_dir(path: Path) -> None:
+    """Persist a file creation, rename or removal along with its contents."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def revoke(path: Path, slip_id: str, by: str, reason: str, now: int, agent_id: str = "") -> None:
     """Revoke one slip. With agent_id (tripwires), also revoke every slip that agent got at or before `now`."""
     # shortcut: unsigned local file; sign revocations when the proxy runs on another host.
@@ -63,8 +72,11 @@ def revoke(path: Path, slip_id: str, by: str, reason: str, now: int, agent_id: s
     entry = {"slip_id": slip_id, "revoked_by": by, "reason": reason, "ts": now}
     if agent_id:
         entry["agent_id"] = agent_id
-    with path.open("a") as f:
+    with locked(path.with_suffix(".lock")), path.open("a") as f:
         f.write(json.dumps(entry) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+        sync_dir(path.parent)
 
 
 class Revoked(set):
@@ -75,17 +87,22 @@ class Revoked(set):
         self.agents: dict[str, int] = dict(agents or {})
 
     def covers(self, slip) -> bool:
-        cutoff = self.agents.get(slip.agent_id)
-        return slip.slip_id in self or (cutoff is not None and slip.issued_at <= cutoff)
+        cutoff = max(self.agents.get(slip.agent_id, -1), self.agents.get("*", -1))
+        return slip.slip_id in self or slip.issued_at <= cutoff
 
 
 def load_revoked(path: Path) -> Revoked:
     """Revoked slips. A corrupt file raises (fail closed), never yields a partial set."""
     path = Path(path)
-    if not path.exists():
+    lock = path.with_suffix(".lock")
+    if not path.exists() and not lock.exists():
         return Revoked()
+    with locked(lock):
+        if not path.exists():
+            raise ValueError("revocation log missing after initialization")
+        lines = path.read_text().splitlines()
     revoked = Revoked()
-    for n, line in enumerate(path.read_text().splitlines(), 1):
+    for n, line in enumerate(lines, 1):
         if not line.strip():
             continue
         try:

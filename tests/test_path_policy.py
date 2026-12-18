@@ -85,3 +85,24 @@ def test_ambiguous_json_and_routes_are_rejected():
     assert _json_object(json.dumps({"branch": "warden/a"}).encode()) == {"branch": "warden/a"}
     assert route("PUT", "contents/file?branch=main") is None
     assert route("PUT", "pulls/" + "1" * 5000 + "/merge") is None
+
+
+def test_generated_route_inputs_never_escape_their_repository_or_branch():
+    """Deterministic grammar-based fuzzing of delimiters, paths and malformed bodies."""
+    import random
+
+    rng = random.Random(0x57415244)
+    fragments = [".", "..", "", "src", ".github", "%2f", "%00", "%25", "%5C", "%2e", "?", "#", "\\",
+                 "\x00", "%C3%A9", "main", "warden/fix", " ", "A" * 500]
+    for _ in range(3000):
+        file = "/".join(rng.choices(fragments, k=rng.randint(1, 6)))
+        branch = rng.choice([None, False, [], {}, 0, "main", "warden/set", "refs/heads/warden/set"])
+        request = route("PUT", "contents/" + file, branch=branch)
+        if request is None:
+            continue
+        assert request.repo == REPO and request.action == "contents:write"
+        if check(request).allowed:
+            path = request.context["path"]
+            assert branch == "warden/set"
+            assert not set(path.split("/")).intersection(("", ".", ".."))
+            assert path.split("/")[0].casefold() != ".github"

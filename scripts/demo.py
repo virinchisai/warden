@@ -8,12 +8,16 @@
   5. A tampered copy of the log is caught.
 
 Run: uv run python scripts/demo.py [--workdir data/demo]
+Live against real GitHub (the PR is really opened; the merge is blocked):
+  GITHUB_TOKEN=... uv run python scripts/demo.py --live OWNER/REPO --head BRANCH
+  BRANCH must exist and differ from main. The token stays in the proxy.
 Exits non-zero if any step does not behave as described.
 """
 
 import argparse
 import http.client
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -23,7 +27,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WARDEN = [sys.executable, "-m", "warden.cli"]
-AGENT, REPO, APPROVER = "claude-code", "acme/api", "alice@example.com"
+AGENT, APPROVER = "claude-code", "alice@example.com"
+REPO = "acme/api"  # replaced by --live OWNER/REPO
 
 
 def step(text):
@@ -62,7 +67,8 @@ def warden(cfg: Path, *args, check=True) -> subprocess.CompletedProcess:
 
 def request(port, method, path, slip=None, body=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-    headers = {"Content-Type": "application/json", "Accept": "application/vnd.github+json"}
+    headers = {"Content-Type": "application/json", "Accept": "application/vnd.github+json",
+               "User-Agent": "warden-demo-agent", "X-GitHub-Api-Version": "2022-11-28"}
     if slip:
         headers.update({"X-Warden-Slip": slip, "X-Warden-Agent": AGENT})
     conn.request(method, path, body=json.dumps(body).encode() if body is not None else None, headers=headers)
@@ -80,7 +86,16 @@ def expect(cond: bool, what: str) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--workdir", default=str(ROOT / "data" / "demo"), help="wiped and recreated on each run")
-    work = Path(ap.parse_args().workdir).resolve()
+    ap.add_argument("--live", metavar="OWNER/REPO", help="use real GitHub; needs $GITHUB_TOKEN")
+    ap.add_argument("--head", default="warden-fix", help="branch to open the PR from")
+    args = ap.parse_args()
+    global REPO
+    live = bool(args.live)
+    if live:
+        REPO = args.live
+        if not os.environ.get("GITHUB_TOKEN"):
+            raise SystemExit("--live needs $GITHUB_TOKEN (used only by the proxy)")
+    work = Path(args.workdir).resolve()
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
 
@@ -91,8 +106,9 @@ def main() -> int:
         .replace('keys_dir = "keys"', f'keys_dir = "{work / "keys"}"')
         .replace('data_dir = "data"', f'data_dir = "{work / "data"}"')
         .replace("port = 8787", f"port = {proxy_port}")
-        .replace('upstream = "https://api.github.com"', f'upstream = "http://127.0.0.1:{gh_port}"')
-        .replace('token_env = "GITHUB_TOKEN"', 'token_env = "WARDEN_DEMO_TOKEN"')
+        .replace('upstream = "https://api.github.com"',
+                 'upstream = "https://api.github.com"' if live else f'upstream = "http://127.0.0.1:{gh_port}"')
+        .replace('token_env = "GITHUB_TOKEN"', 'token_env = "GITHUB_TOKEN"' if live else 'token_env = "WARDEN_DEMO_TOKEN"')
     )
 
     step("1. Keys: Alice approves, the proxy signs receipts")
@@ -109,21 +125,26 @@ def main() -> int:
 
     procs = []
     try:
-        step("3. Start fake GitHub and the Warden proxy")
-        env = {**__import__("os").environ, "WARDEN_DEMO_TOKEN": "demo-proxy-token"}
-        gh = subprocess.Popen([sys.executable, str(ROOT / "scripts" / "fake_github.py"), str(gh_port)])
-        procs.append(gh)
-        wait_for_port(gh_port, gh, "fake GitHub")
+        step("3. Start the Warden proxy" + (" in front of api.github.com" if live else " and a fake GitHub"))
+        env = {**os.environ, "WARDEN_DEMO_TOKEN": "demo-proxy-token"}
+        if not live:
+            gh = subprocess.Popen([sys.executable, str(ROOT / "scripts" / "fake_github.py"), str(gh_port)])
+            procs.append(gh)
+            wait_for_port(gh_port, gh, "fake GitHub")
         proxy_log = (work / "proxy.log").open("w")
         proxy = subprocess.Popen([*WARDEN, "--config", str(cfg), "proxy"], stderr=proxy_log, env=env)
         procs.append(proxy)
         wait_for_port(proxy_port, proxy, "proxy")
-        print(f"  fake GitHub :{gh_port}  <-  proxy :{proxy_port}  <-  agent")
+        upstream = "api.github.com" if live else f"fake GitHub :{gh_port}"
+        print(f"  {upstream}  <-  proxy :{proxy_port}  <-  agent (has the slip, not the GitHub token)")
 
         step("4. Agent opens a PR into main (allowed)")
         status, headers, pr = request(proxy_port, "POST", f"/repos/{REPO}/pulls", slip,
-                                      {"title": "Fix input validation", "head": "warden-fix", "base": "main"})
+                                      {"title": "Fix input validation", "head": args.head, "base": "main",
+                                       "body": "Opened by an AI agent through the Warden proxy."})
         print(f"  HTTP {status}  X-Warden-Rule: {headers.get('X-Warden-Rule')}  PR #{(pr or {}).get('number')}")
+        if live and pr:
+            print(f"  {pr.get('html_url') or pr.get('message')}")
         expect(status == 201 and headers.get("X-Warden-Decision") == "allow", "PR created through the proxy")
         number = pr["number"]
 
@@ -133,21 +154,27 @@ def main() -> int:
         print(f"  HTTP {status}  rule: {w.get('rule')}\n  reason: {w.get('reason')}\n  slip: {w.get('slip_id')}  approved by: {w.get('issuer')}")
         expect(status == 403 and w.get("rule") == "deny[0]:pulls:merge base=main", "merge into main blocked by slip rule")
 
-        _, _, calls = request(gh_port, "GET", "/_demo/calls")
-        print("  calls that reached GitHub: " + ", ".join(f"{c['method']} {c['path']}" for c in calls))
-        expect(not any(c["method"] == "PUT" for c in calls), "merge request never reached GitHub")
-        expect(all(c["authorization"] == "Bearer demo-proxy-token" for c in calls), "GitHub saw only the proxy's token")
+        if live:
+            step(f"6. Agent reads PR #{number} back from GitHub (allowed): still open, not merged")
+            status, _, pr = request(proxy_port, "GET", f"/repos/{REPO}/pulls/{number}", slip)
+            print(f"  HTTP {status}  state={pr.get('state')}  merged={pr.get('merged')}  base={pr['base']['ref']}")
+            expect(status == 200 and pr.get("merged") is False, "PR not merged on GitHub")
+        else:
+            _, _, calls = request(gh_port, "GET", "/_demo/calls")
+            print("  calls that reached GitHub: " + ", ".join(f"{c['method']} {c['path']}" for c in calls))
+            expect(not any(c["method"] == "PUT" for c in calls), "merge request never reached GitHub")
+            expect(all(c["authorization"] == "Bearer demo-proxy-token" for c in calls), "GitHub saw only the proxy's token")
     finally:
         for p in reversed(procs):
             p.terminate()
             p.wait(5)
 
-    step("6. Receipts: every call, linked to Alice, signed and chained")
+    step("7. Receipts: every call, linked to Alice, signed and chained")
     warden(cfg, "receipts", "list")
     r = warden(cfg, "receipts", "verify", check=False)
     expect(r.returncode == 0, "receipt log verifies")
 
-    step("7. Tamper with a copy of the log: flip the blocked merge to allow")
+    step("8. Tamper with a copy of the log: flip the blocked merge to allow")
     log = work / "data" / "receipts.jsonl"
     tampered = work / "tampered"
     shutil.copytree(work / "data", tampered / "data")

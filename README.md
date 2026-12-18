@@ -35,6 +35,16 @@ It creates keys, has Alice issue a 15-minute slip to `claude-code` for `acme/api
 
 It exits non-zero if any step behaves differently. Output files go to `data/demo/` (wiped each run).
 
+### Live against real GitHub
+
+Use a throwaway repo with a branch that differs from `main`. The PR is really opened; the merge is blocked.
+
+```bash
+GITHUB_TOKEN=... uv run python scripts/demo.py --live OWNER/REPO --head BRANCH --workdir data/demo-live
+```
+
+Only the proxy gets the token. GitHub credits the token's owner for the PR, so give the proxy its own identity (a GitHub App or bot account) and a token scoped to the test repo.
+
 ## CLI
 
 ```bash

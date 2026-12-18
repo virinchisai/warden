@@ -72,7 +72,8 @@ def test_issue_then_inspect_valid(capsys, cfg, tmp_path):
     assert slip.scope.repos == ("acme/api",)
     assert slip.scope.deny[0].when == {"base": "main"}
     assert slip.expires_at - slip.issued_at == 600  # default from config
-    assert (tmp_path / "data" / "slips" / f"{slip.slip_id}.json").exists()
+    saved = tmp_path / "data" / "slips" / f"{slip.slip_id}.json"
+    assert stat.S_IMODE(os.stat(saved).st_mode) == 0o600
 
     code, out, _ = run(capsys, "--config", cfg, "slip", "inspect", token)
     assert code == 0

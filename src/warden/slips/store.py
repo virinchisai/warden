@@ -46,9 +46,10 @@ def find_signing_key(keys_dir: Path, owner: str, alg: str) -> Key | None:
 
 def save_slip(slips_dir: Path, slip: Slip) -> Path:
     slips_dir = Path(slips_dir)
-    slips_dir.mkdir(parents=True, exist_ok=True)
+    # Owner-only: a slip works as a bearer credential until it expires.
+    slips_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = slips_dir / f"{slip.slip_id}.json"
-    path.write_text(json.dumps(slip.to_dict(), indent=2) + "\n")
+    _write_private(path, json.dumps(slip.to_dict(), indent=2) + "\n")
     return path
 
 

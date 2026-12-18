@@ -20,7 +20,7 @@ def write_config(tmp_path, algorithm=None, name="warden.toml"):
     cfg.write_text(
         f'[signing]\nalgorithm = "{alg}"\n\n'
         f'[paths]\nkeys_dir = "{tmp_path / "keys"}"\ndata_dir = "{tmp_path / "data"}"\n\n'
-        "[slips]\ndefault_ttl_seconds = 600\n"
+        '[slips]\napprovers = ["alice@example.com", "alice"]\ndefault_ttl_seconds = 600\n'
     )
     return str(cfg)
 

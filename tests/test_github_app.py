@@ -125,7 +125,7 @@ def test_proxy_returns_502_when_token_provider_fails(tmp_path):
         raise ValueError("GitHub App token exchange failed: HTTP 401")
 
     token, api = register(tmp_path, slip)
-    proxy = serve(make_server("127.0.0.1", 0, Enforcer(tmp_path / "keys", tmp_path / "r.jsonl", lambda r, n: None),
+    proxy = serve(make_server("127.0.0.1", 0, Enforcer(tmp_path / "keys", tmp_path / "r.jsonl", lambda r, n: None, approvers=frozenset({"alice@example.com"})),
                               f"http://127.0.0.1:{upstream.server_port}", broken, lambda o: None, api))
     try:
         status, _, body = call(proxy.server_port, "GET", "/repos/acme/api/pulls", token)

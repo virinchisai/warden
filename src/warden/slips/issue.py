@@ -29,13 +29,18 @@ def issue_slip(
     return dataclasses.replace(slip, alg=signed["alg"], kid=signed["kid"], sig=signed["sig"])
 
 
-def verify_slip(slip: Slip, keyring: dict[str, Key], now: int, revoked: set[str] | frozenset[str] = frozenset()) -> Decision:
+def verify_slip(slip: Slip, keyring: dict[str, Key], now: int, revoked: set[str] | frozenset[str] = frozenset(),
+                *, receipt_signer: str = "warden-proxy", approvers: frozenset[str] | None = None) -> Decision:
     """Check revocation, signature, key ownership and validity window. Scope is checked separately."""
     rule = f"slip:{slip.slip_id}"
 
     def deny(reason: str) -> Decision:
         return Decision(False, rule, reason)
 
+    if slip.issuer in ("warden-proxy", receipt_signer):
+        return deny("receipt signer cannot approve slips")
+    if approvers is not None and slip.issuer not in approvers:
+        return deny("issuer is not a trusted slip approver")
     if slip.slip_id in revoked:
         return deny("slip has been revoked")
     cutoffs = getattr(revoked, "agents", {})

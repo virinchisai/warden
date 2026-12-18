@@ -92,6 +92,7 @@ def main():
     cfg = work / "warden.toml"
     cfg.write_text(
         f'[paths]\nkeys_dir = "{work / "keys"}"\ndata_dir = "{work / "data"}"\n'
+        '[slips]\napprovers = ["alice@example.com"]\n'
         f'[proxy]\nport = {proxy_port}\nupstream = "http://127.0.0.1:{gh_port}"\ntoken_env = "WARDEN_DEMO_TOKEN"\n'
     )
     warden(cfg, "key", "new", "--owner", APPROVER)

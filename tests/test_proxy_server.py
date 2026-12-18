@@ -85,7 +85,7 @@ def setup(tmp_path):
     slip = issue_slip("claude-code", key, priv, SCOPE, 600, int(time.time()))
     token, api = register(tmp_path, slip)
     outcomes = []
-    enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", pr_base_lookup(up_url, "real-token"))
+    enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", pr_base_lookup(up_url, "real-token"), approvers=frozenset({"alice@example.com"}))
     proxy = serve(make_server("127.0.0.1", 0, enforcer, up_url, "real-token", outcomes.append, api))
     yield proxy.server_port, token, outcomes
     proxy.shutdown()
@@ -153,7 +153,7 @@ def test_retarget_race_is_serialised(tmp_path):
     FakeGitHub.calls = []
     upstream = serve(ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHub))
     token, api = register(tmp_path, slip)
-    enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", slow_lookup)
+    enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", slow_lookup, approvers=frozenset({"alice@example.com"}))
     proxy = serve(make_server("127.0.0.1", 0, enforcer, f"http://127.0.0.1:{upstream.server_port}", "t",
                               lambda o: events.append(o.action), api))
     try:
@@ -190,7 +190,7 @@ def test_unknown_route_blocked(setup):
 
 def test_recorder_failure_blocks_request(tmp_path, setup):
     _, token, _ = setup
-    enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", lambda r, n: None)
+    enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", lambda r, n: None, approvers=frozenset({"alice@example.com"}))
 
     api = AgentAPI(tmp_path, tmp_path / "keys", tmp_path / "receipts.jsonl", "warden-proxy")
 
@@ -219,7 +219,7 @@ def test_cli_proxy_writes_verifiable_receipts(tmp_path):
     FakeGitHub.calls = []
     upstream = serve(ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHub))
     cfg = config_mod.Config(keys_dir=tmp_path / "keys", data_dir=tmp_path / "data",
-                            upstream=f"http://127.0.0.1:{upstream.server_port}", proxy_port=0)
+                            approvers=frozenset({"alice@example.com"}), upstream=f"http://127.0.0.1:{upstream.server_port}", proxy_port=0)
     import time
 
     key, priv = new_key("alice@example.com", signer.DEFAULT_ALG, 0)

@@ -35,6 +35,11 @@ class Config:
     tls_key: Path | None = None  # proxy private key
     ca_file: Path | None = None  # agent trust bundle for the proxy
     policy: Policy = Policy()
+    approvers: frozenset[str] = frozenset()
+
+    def check_approver(self, issuer: str):
+        if issuer in ("warden-proxy", self.receipt_signer) or issuer not in self.approvers:
+            raise ValueError(f"{issuer!r} is not a trusted slip approver")
     checkpoint: Path | None = None
 
     @property
@@ -77,6 +82,22 @@ def load(path: str | None = None) -> Config:
             raise ValueError(f"proxy.{name} must be a non-empty file path")
         return Path(proxy[name])
 
+    policy = Policy.parse(raw["policy"], ACTIONS) if "policy" in raw else Policy()
+    names = slips.get("approvers", [])
+    if not isinstance(names, list) or not all(
+        isinstance(n, str) and n and n.strip() == n and "*" not in n for n in names
+    ):
+        raise ValueError("slips.approvers must be a list of exact names")
+    owners = frozenset(names)
+    if policy.grants is not None:
+        granted = frozenset(owner for _, owner, _ in policy.grants)
+        owners = owners & granted if "approvers" in slips else granted
+    receipt_owner = receipts.get("signer", Config.receipt_signer)
+    if not isinstance(receipt_owner, str) or not receipt_owner.strip():
+        raise ValueError("receipts.signer must be a nonempty name")
+    if {receipt_owner, "warden-proxy"} & owners:
+        raise ValueError("receipt signer cannot approve slips")
+
     cfg = Config(
         algorithm=signing.get("algorithm", Config.algorithm),
         digest=signing.get("digest", Config.digest),
@@ -95,7 +116,8 @@ def load(path: str | None = None) -> Config:
         tls_cert=tls_path("tls_cert"),
         tls_key=tls_path("tls_key"),
         ca_file=tls_path("ca_file"),
-        policy=Policy.parse(raw["policy"], ACTIONS) if "policy" in raw else Policy(),
+        policy=policy,
+        approvers=owners,
         checkpoint=Path(receipts["checkpoint"]) if "checkpoint" in receipts else None,
     )
     if (not isinstance(cfg.branch_source, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", cfg.branch_source)

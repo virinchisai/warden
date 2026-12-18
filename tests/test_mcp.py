@@ -32,6 +32,7 @@ def stack(tmp_path):
     cfg_path = tmp_path / "warden.toml"
     cfg_path.write_text(
         f'[paths]\nkeys_dir = "{tmp_path / "keys"}"\ndata_dir = "{tmp_path / "data"}"\n'
+        '[slips]\napprovers = ["alice@example.com"]\n'
         f'[proxy]\nport = 0\nupstream = "http://127.0.0.1:{gh.server_port}"\n'
     )
     for owner in ("alice@example.com", "warden-proxy"):

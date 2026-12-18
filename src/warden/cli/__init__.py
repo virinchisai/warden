@@ -96,6 +96,7 @@ def cmd_slip_issue(cfg, args) -> int:
         raise CliError(f"no signing key for {args.issuer!r} with algorithm {cfg.algorithm!r}; run `warden key new`")
     rules = [*(_parse_deny(d) for d in args.deny), *(_parse_deny(d, tripwire=True) for d in args.tripwire)]
     scope = _checked(build_scope(args.repo, args.preset, args.allow, rules))
+    cfg.check_approver(args.issuer)
     cfg.policy.check_scope(scope, args.issuer)
     slip = issue_slip(
         args.agent, key, store.load_private_key(cfg.keys_dir, key.kid), scope,
@@ -109,7 +110,8 @@ def cmd_slip_issue(cfg, args) -> int:
 
 def cmd_slip_inspect(cfg, args) -> int:
     slip = _read_slip(args.slip)
-    decision = verify_slip(slip, store.load_keyring(cfg.keys_dir), int(time.time()), store.load_revoked(cfg.revocations))
+    decision = verify_slip(slip, store.load_keyring(cfg.keys_dir), int(time.time()), store.load_revoked(cfg.revocations),
+                           receipt_signer=cfg.receipt_signer, approvers=cfg.approvers)
     if args.json:
         print(json.dumps({"slip": slip.to_dict(), "decision": asdict(decision)}, indent=2))
     else:
@@ -145,6 +147,7 @@ def cmd_slip_approve(cfg, args) -> int:
     scope = requests.request_scope(req)
     extra = tuple(_parse_deny(d, tripwire=True) for d in args.tripwire)  # the approver can only narrow
     scope = _checked(Scope(scope.repos, scope.allow, (*scope.deny, *extra)))
+    cfg.check_approver(args.issuer)
     cfg.policy.check_scope(scope, args.issuer)
     ttl = args.ttl or req["ttl_seconds"]
     rows = [("agent", req["agent_id"]), ("reason", req.get("reason", "")), ("repos", ", ".join(scope.repos)),
@@ -222,6 +225,7 @@ def build_proxy(cfg, token, quiet: bool = False):
         return finish if outcome.decision.allowed else None
 
     enforcer = proxy.Enforcer(cfg.keys_dir, cfg.revocations, pr_base_lookup(cfg.upstream, token), policy=cfg.policy,
+                              receipt_signer=cfg.receipt_signer, approvers=cfg.approvers,
                               lookup_source=source_lookup(cfg.upstream, token, cfg.branch_source))
     from warden.proxy.agent_api import AgentAPI
 

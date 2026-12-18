@@ -78,7 +78,7 @@ def test_enforcer_revokes_on_tripwire(tmp_path):
     key, priv = new_key("alice@example.com", signer.DEFAULT_ALG, NOW)
     store.save_key(tmp_path / "keys", key, priv)
     slip = issue_slip("claude-code", key, priv, FIX, 600, NOW)
-    enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", lambda r, n: "main", clock=lambda: NOW + 5)
+    enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", lambda r, n: "main", clock=lambda: NOW + 5, approvers=frozenset({"alice@example.com"}))
     tok = slip.to_token()
 
     assert enforcer.decide("POST", "/repos/acme/api/pulls", tok, "claude-code", b'{"base":"main","head":"warden/fix"}').decision.allowed
@@ -114,7 +114,7 @@ def test_tripwire_cuts_off_every_slip_the_agent_holds(tmp_path):
     second = issue_slip("claude-code", key, priv, FIX, 600, NOW + 1)
     other_agent = issue_slip("codex", key, priv, FIX, 600, NOW + 1)
     clock = [NOW + 5]
-    enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", lambda r, n: "main", clock=lambda: clock[0])
+    enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", lambda r, n: "main", clock=lambda: clock[0], approvers=frozenset({"alice@example.com"}))
 
     def get(slip, agent="claude-code"):
         return enforcer.decide("GET", "/repos/acme/api/pulls", slip.to_token(), agent, b"").decision

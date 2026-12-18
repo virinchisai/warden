@@ -53,9 +53,14 @@ class Enforcer:
         clock: Callable[[], float] = time.time,
         *,
         policy: Policy = Policy(),
+        receipt_signer: str = "warden-proxy",
+        approvers: frozenset[str] | None = None,
         lookup_source: Callable[[str], str | None] | None = None,
     ):
         self.policy = policy
+        self.receipt_signer = receipt_signer
+        self.approvers = approvers if approvers is not None else frozenset(
+            issuer for _, issuer, _ in policy.grants or ())
         self.lookup_source = lookup_source
         self.keys_dir = keys_dir
         self.revocations = revocations
@@ -100,14 +105,15 @@ class Enforcer:
         except ValueError as e:
             return out(False, "malformed-slip", str(e))
 
-        # shortcut: re-reads keys and revocations per request so revocation is immediate; cache when load matters.
         try:
             if agents.is_disabled(self.revocations.parent, slip.agent_id):
                 return out(False, "agent-disabled", "agent disabled", slip=slip)
             revoked = store.load_revoked(self.revocations)
+            keys = store.load_keyring(self.keys_dir)
         except (OSError, ValueError):
             return out(False, "storage-failure", "cannot verify agent or revocation state", slip=slip)
-        verdict = verify_slip(slip, store.load_keyring(self.keys_dir), int(self.clock()), revoked)
+        verdict = verify_slip(slip, keys, int(self.clock()), revoked, receipt_signer=self.receipt_signer,
+                              approvers=self.approvers)
         if not verdict.allowed:
             return Outcome(verdict, method, path, agent_id, slip)
         if agent_id != slip.agent_id:

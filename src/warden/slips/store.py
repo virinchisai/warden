@@ -33,7 +33,12 @@ def save_key(keys_dir: Path, key: Key, private_key: bytes) -> None:
 
 def load_keyring(keys_dir: Path) -> dict[str, Key]:
     keys = (Key.from_dict(json.loads(p.read_text())) for p in sorted(Path(keys_dir).glob("*.pub.json")))
-    return {k.kid: k for k in keys}
+    ring = {}
+    for key in keys:
+        if key.kid in ring or signer.key_id(key.alg, signer.b64d(key.public_key)) != key.kid:
+            raise ValueError("duplicate or inconsistent key identity")
+        ring[key.kid] = key
+    return ring
 
 
 def load_private_key(keys_dir: Path, kid: str) -> bytes:

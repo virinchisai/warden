@@ -1,5 +1,6 @@
 # Secrets and runtime data: never commit
 keys/
+.*.warden-integrity/
 data/
 *.pem
 *.key

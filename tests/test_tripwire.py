@@ -135,5 +135,11 @@ def test_tripwire_cuts_off_every_slip_the_agent_holds(tmp_path):
 def test_revocation_file_without_agent_field_still_loads(tmp_path):
     path = tmp_path / "rev.jsonl"
     path.write_text('{"slip_id": "s1", "revoked_by": "a", "reason": "", "ts": 1}\n')
+    from warden.slips import integrity
+
+    with pytest.raises(ValueError, match="integrity"):
+        store.load_revoked(path)
+    # The legacy record layout remains readable inside an authenticated snapshot.
+    integrity.write(path, path.read_bytes())
     revoked = store.load_revoked(path)
     assert "s1" in revoked and revoked.agents == {}

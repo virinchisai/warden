@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from warden.policy import Policy
-from warden.slips import Decision, Slip, agents, store, verify_slip
+from warden.slips import Decision, Slip, agents, integrity, store, verify_slip
 
 from warden.slips.presets import PATH_GUARDS
 
@@ -67,13 +67,15 @@ class Enforcer:
         self.lookup_pr_base = lookup_pr_base
         self.clock = clock
         self.halted = threading.Event()
-        self.marker = revocations.with_suffix(".running")
+        self.marker = integrity.directory(revocations.parent) / revocations.with_suffix(".running").name
         self.armed = False
 
     def start(self):
         """Arm recovery while the proxy holds the exclusive receipt writer lock."""
-        self.marker.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.revocations.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        integrity.prepare(self.revocations.parent)
         store.load_revoked(self.revocations)
+        agents.load_agents(self.revocations.parent)
         if self.marker.exists():
             # An interrupted write may have left no record of which agent tripped.
             store.revoke(self.revocations, "recovery", "warden-proxy", "unclean shutdown", int(self.clock()), "*")

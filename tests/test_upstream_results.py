@@ -71,3 +71,27 @@ def test_revocation_during_decision_sync_blocks_forwarding(stack, monkeypatch): 
     assert result["status"] == 403 and not gh.calls
     decision, outcome = read_receipts(cfg.receipts_path)
     assert outcome.context == {"state": "not-sent", "decision_hash": decision.hash}
+
+
+@pytest.mark.parametrize("change", ["token", "approver"])
+def test_authority_removed_during_sync_prevents_forward(stack, monkeypatch, change):  # noqa: F811
+    from warden.slips import agents
+
+    client, gh, cfg_path, cfg, _ = stack
+    approve(cfg_path, client.request_slip(["acme/api"], "review", preset="read")["request_id"])
+    original = ReceiptLog.append
+
+    def rotate(log, record):
+        receipt = original(log, record)
+        if receipt.decision == "allow":
+            if change == "token":
+                agents.add_agent(cfg.data_dir, receipt.agent_id, receipt.ts, rotate=True)
+            else:
+                key = store.find_signing_key(cfg.keys_dir, "alice@example.com", cfg.algorithm)
+                (cfg.keys_dir / f"{key.kid}.pub.json").unlink()
+        return receipt
+
+    monkeypatch.setattr(ReceiptLog, "append", rotate)
+    response = client.github("GET", "/repos/acme/api/contents/README.md")
+    assert response["status"] == 403 and not gh.calls
+    assert read_receipts(cfg.receipts_path)[-1].context["state"] == "not-sent"

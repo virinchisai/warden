@@ -10,7 +10,8 @@ import pytest
 from warden import signer
 from warden.proxy import Enforcer, make_server
 from warden.proxy.server import pr_base_lookup
-from warden.slips import Rule, Scope, issue_slip, new_key, store
+from warden.proxy.agent_api import AgentAPI
+from warden.slips import Rule, Scope, agents, issue_slip, new_key, requests, store
 
 SCOPE = Scope(
     repos=("acme/api",),
@@ -57,6 +58,15 @@ class FakeGitHub(BaseHTTPRequestHandler):
         self._reply(200, {"number": 1})
 
 
+def register(data, slip):
+    token = agents.add_agent(data, slip.agent_id, 0)
+    req = requests.create_request(data / "requests", slip.agent_id, list(slip.scope.repos), None,
+                                  list(slip.scope.allow), [], 600, "test", slip.issued_at)
+    store.save_slip(data / "slips", slip)
+    requests.decide_request(data / "requests", req["request_id"], "approved", slip.issuer, slip.issued_at, slip.slip_id)
+    return token, AgentAPI(data, data / "keys", data / "receipts.jsonl", "warden-proxy")
+
+
 def serve(server):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
@@ -73,52 +83,53 @@ def setup(tmp_path):
     import time
 
     slip = issue_slip("claude-code", key, priv, SCOPE, 600, int(time.time()))
+    token, api = register(tmp_path, slip)
     outcomes = []
-    enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", pr_base_lookup(up_url, "real-token"))
-    proxy = serve(make_server("127.0.0.1", 0, enforcer, up_url, "real-token", outcomes.append))
-    yield proxy.server_port, slip, outcomes
+    enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", pr_base_lookup(up_url, "real-token"), approvers=frozenset({"alice@example.com"}))
+    proxy = serve(make_server("127.0.0.1", 0, enforcer, up_url, "real-token", outcomes.append, api))
+    yield proxy.server_port, token, outcomes
     proxy.shutdown()
     upstream.shutdown()
 
 
-def call(port, method, path, slip=None, body=None, headers=None):
+def call(port, method, path, token=None, body=None, headers=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     h = {"Content-Type": "application/json", **(headers or {})}
-    if slip:
-        h.update({"X-Warden-Slip": slip.to_token(), "X-Warden-Agent": slip.agent_id})
+    if token:
+        h["Authorization"] = f"Bearer {token}"
     conn.request(method, path, body=json.dumps(body).encode() if body is not None else None, headers=h)
     r = conn.getresponse()
     return r.status, dict(r.getheaders()), json.loads(r.read() or b"null")
 
 
 def test_open_pr_forwarded_with_real_token_and_without_slip(setup):
-    port, slip, outcomes = setup
-    status, headers, body = call(port, "POST", "/repos/acme/api/pulls", slip,
+    port, token, outcomes = setup
+    status, headers, body = call(port, "POST", "/repos/acme/api/pulls", token,
                                  {"title": "fix", "head": "fix", "base": "main"},
-                                 {"Authorization": "token agent-supplied"})
+                                 {"Cookie": "agent-supplied"})
     assert status == 201 and body == {"number": 3}
-    assert headers["X-Warden-Decision"] == "allow" and headers["X-Warden-Slip-Id"] == slip.slip_id
+    assert headers["X-Warden-Decision"] == "allow" and headers["X-Warden-Slip-Id"] == outcomes[-1].slip.slip_id
     method, path, fwd_headers, fwd_body = FakeGitHub.calls[-1]
     assert (method, path) == ("POST", "/repos/acme/api/pulls")
-    assert fwd_headers["Authorization"] == "Bearer real-token"
+    assert fwd_headers["Authorization"] == "Bearer real-token" and "Cookie" not in fwd_headers
     assert not any(k.lower().startswith("x-warden") for k in fwd_headers)
     assert json.loads(fwd_body)["title"] == "fix"
     assert outcomes[-1].decision.allowed
 
 
 def test_merge_to_main_blocked_and_never_forwarded(setup):
-    port, slip, outcomes = setup
-    status, headers, body = call(port, "PUT", "/repos/acme/api/pulls/1/merge", slip, {})
+    port, token, outcomes = setup
+    status, headers, body = call(port, "PUT", "/repos/acme/api/pulls/1/merge", token, {})
     assert status == 403 and headers["X-Warden-Decision"] == "deny"
     assert body["warden"]["rule"] == "deny[0]:pulls:merge base=main"
-    assert body["warden"]["slip_id"] == slip.slip_id
+    assert body["warden"]["slip_id"] == outcomes[-1].slip.slip_id
     assert [c[:2] for c in FakeGitHub.calls] == [("GET", "/repos/acme/api/pulls/1")]  # base lookup only
     assert not outcomes[-1].decision.allowed
 
 
 def test_merge_to_dev_forwarded(setup):
-    port, slip, _ = setup
-    status, _, body = call(port, "PUT", "/repos/acme/api/pulls/2/merge", slip, {})
+    port, token, _ = setup
+    status, _, body = call(port, "PUT", "/repos/acme/api/pulls/2/merge", token, {})
     assert status == 200 and body == {"merged": True}
 
 
@@ -141,15 +152,16 @@ def test_retarget_race_is_serialised(tmp_path):
     slip = issue_slip("claude-code", key, priv, scope, 600, int(time.time()))
     FakeGitHub.calls = []
     upstream = serve(ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHub))
-    enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", slow_lookup)
+    token, api = register(tmp_path, slip)
+    enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", slow_lookup, approvers=frozenset({"alice@example.com"}))
     proxy = serve(make_server("127.0.0.1", 0, enforcer, f"http://127.0.0.1:{upstream.server_port}", "t",
-                              lambda o: events.append(o.action)))
+                              lambda o: events.append(o.action), api))
     try:
-        merge = threading.Thread(target=call, args=(proxy.server_port, "PUT", "/repos/acme/api/pulls/1/merge", slip, {}))
+        merge = threading.Thread(target=call, args=(proxy.server_port, "PUT", "/repos/acme/api/pulls/1/merge", token, {}))
         merge.start()
         while "lookup-start" not in events:
             time.sleep(0.01)
-        retarget = threading.Thread(target=call, args=(proxy.server_port, "PATCH", "/repos/acme/api/pulls/1", slip, {"base": "main"}))
+        retarget = threading.Thread(target=call, args=(proxy.server_port, "PATCH", "/repos/acme/api/pulls/1", token, {"base": "main"}))
         retarget.start()
         time.sleep(0.2)
         assert "pulls:update" not in events  # blocked behind the merge's lock
@@ -162,30 +174,32 @@ def test_retarget_race_is_serialised(tmp_path):
         upstream.shutdown()
 
 
-def test_no_slip_blocked(setup):
+def test_no_auth_blocked(setup):
     port, _, _ = setup
     status, _, body = call(port, "GET", "/repos/acme/api/pulls")
-    assert status == 403 and body["warden"]["rule"] == "no-slip"
+    assert status == 401 and body["warden"]["rule"] == "agent-auth"
     assert FakeGitHub.calls == []
 
 
 def test_unknown_route_blocked(setup):
-    port, slip, _ = setup
-    status, _, body = call(port, "DELETE", "/repos/acme/api", slip)
+    port, token, _ = setup
+    status, _, body = call(port, "DELETE", "/repos/acme/api", token)
     assert status == 403 and body["warden"]["rule"] == "unknown-route"
     assert FakeGitHub.calls == []
 
 
 def test_recorder_failure_blocks_request(tmp_path, setup):
-    _, slip, _ = setup
-    enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", lambda r, n: None)
+    _, token, _ = setup
+    enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", lambda r, n: None, approvers=frozenset({"alice@example.com"}))
+
+    api = AgentAPI(tmp_path, tmp_path / "keys", tmp_path / "receipts.jsonl", "warden-proxy")
 
     def broken(outcome):
         raise OSError("disk full")
 
-    proxy = serve(make_server("127.0.0.1", 0, enforcer, "http://127.0.0.1:9", "t", broken))
+    proxy = serve(make_server("127.0.0.1", 0, enforcer, "http://127.0.0.1:9", "t", broken, api))
     try:
-        status, _, body = call(proxy.server_port, "GET", "/repos/acme/api/pulls", slip)
+        status, _, body = call(proxy.server_port, "GET", "/repos/acme/api/pulls", token)
         assert status == 500 and "could not be recorded" in body["warden"]["reason"]
     finally:
         proxy.shutdown()
@@ -205,7 +219,7 @@ def test_cli_proxy_writes_verifiable_receipts(tmp_path):
     FakeGitHub.calls = []
     upstream = serve(ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHub))
     cfg = config_mod.Config(keys_dir=tmp_path / "keys", data_dir=tmp_path / "data",
-                            upstream=f"http://127.0.0.1:{upstream.server_port}", proxy_port=0)
+                            approvers=frozenset({"alice@example.com"}), upstream=f"http://127.0.0.1:{upstream.server_port}", proxy_port=0)
     import time
 
     key, priv = new_key("alice@example.com", signer.DEFAULT_ALG, 0)
@@ -214,11 +228,12 @@ def test_cli_proxy_writes_verifiable_receipts(tmp_path):
     store.save_key(cfg.keys_dir, pkey, ppriv)
     slip = issue_slip("claude-code", key, priv, SCOPE, 600, int(time.time()))
 
+    token, _ = register(cfg.data_dir, slip)
     server, log = build_proxy(cfg, token="real-token", quiet=True)
     serve(server)
     try:
-        assert call(server.server_port, "POST", "/repos/acme/api/pulls", slip, {"base": "main", "head": "x"})[0] == 201
-        assert call(server.server_port, "PUT", "/repos/acme/api/pulls/1/merge", slip, {})[0] == 403
+        assert call(server.server_port, "POST", "/repos/acme/api/pulls", token, {"base": "main", "head": "x"})[0] == 201
+        assert call(server.server_port, "PUT", "/repos/acme/api/pulls/1/merge", token, {})[0] == 403
     finally:
         server.shutdown()
         log.close()

@@ -12,6 +12,7 @@ import hashlib
 import json
 from typing import Protocol
 
+from . import ssh
 from .ed25519 import Ed25519Signer
 
 
@@ -91,7 +92,8 @@ def sign_payload(payload: dict, alg: str, kid: str, private_key: bytes) -> dict:
 
 def verify_payload(signed: dict, public_key: bytes) -> bool:
     """Verify a dict made by sign_payload. Raises UnknownAlgorithm for an unregistered alg."""
-    s = get_signer(signed.get("alg"))
+    alg = signed.get("alg")
+    s = get_signer(alg) if alg != ssh.ALG else ssh
     body = {k: v for k, v in signed.items() if k != "sig"}
     try:
         sig = b64d(signed["sig"])

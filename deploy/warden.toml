@@ -4,10 +4,15 @@ keys_dir = "/etc/warden/keys"
 data_dir = "/var/lib/warden"
 
 [slips]
+approval_mode = "security-key"
 default_ttl_seconds = 900
 
 [proxy]
-host = "10.0.0.5"
+production = true
+# Enable writes only after auditing each repository's CI and protecting secrets.
+ci_reviewed_repositories = []
+host = "127.0.0.1"
+branch_source = "main"
 port = 8787
 tls_cert = "/etc/warden/fullchain.pem"
 tls_key = "/etc/warden/server.key"
@@ -26,5 +31,5 @@ signer = "warden-proxy"
 [[policy.grants]]
 repositories = ["acme/api"]
 approvers = ["alice@example.com"]
-actions = ["metadata:read", "contents:read", "contents:objects", "contents:write",
+actions = ["metadata:read", "contents:read", "contents:objects", "contents:branch", "contents:write",
            "pulls:read", "pulls:create", "issues:read"]

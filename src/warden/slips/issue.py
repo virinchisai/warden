@@ -29,13 +29,19 @@ def issue_slip(
     return dataclasses.replace(slip, alg=signed["alg"], kid=signed["kid"], sig=signed["sig"])
 
 
-def verify_slip(slip: Slip, keyring: dict[str, Key], now: int, revoked: set[str] | frozenset[str] = frozenset()) -> Decision:
+def verify_slip(slip: Slip, keyring: dict[str, Key], now: int, revoked: set[str] | frozenset[str] = frozenset(),
+                *, receipt_signer: str = "warden-proxy", approvers: frozenset[str] | None = None,
+                approval_mode: str = "local") -> Decision:
     """Check revocation, signature, key ownership and validity window. Scope is checked separately."""
     rule = f"slip:{slip.slip_id}"
 
     def deny(reason: str) -> Decision:
         return Decision(False, rule, reason)
 
+    if slip.issuer in ("warden-proxy", receipt_signer):
+        return deny("receipt signer cannot approve slips")
+    if approvers is not None and slip.issuer not in approvers:
+        return deny("issuer is not a trusted slip approver")
     if slip.slip_id in revoked:
         return deny("slip has been revoked")
     cutoffs = getattr(revoked, "agents", {})
@@ -52,14 +58,19 @@ def verify_slip(slip: Slip, keyring: dict[str, Key], now: int, revoked: set[str]
     if key.owner != slip.issuer:
         return deny(f"signing key {key.kid!r} is not owned by issuer {slip.issuer!r}")
     try:
-        ok = signer.verify_payload(slip.to_dict(), signer.b64d(key.public_key))
+        public = signer.b64d(key.public_key)
+        if approval_mode != "local":
+            if key.alg != signer.ssh.ALG:
+                return deny("detached approval required")
+            signer.ssh.public_key(public, hardware=approval_mode == "security-key")
+        ok = signer.verify_payload(slip.to_dict(), public)
     except signer.UnknownAlgorithm:
         return deny(f"unsupported algorithm {slip.alg!r}")
     except (ValueError, binascii.Error):
         return deny(f"key {key.kid!r} has a malformed public key")
     if not ok:
         return deny("bad signature")
-    if slip.expires_at - slip.issued_at > MAX_TTL_SECONDS:
+    if not 0 < slip.expires_at - slip.issued_at <= MAX_TTL_SECONDS:
         return deny(f"slip lifetime exceeds {MAX_TTL_SECONDS} seconds")
     if now < slip.issued_at - CLOCK_SKEW_SECONDS:
         return deny("slip is not yet valid")

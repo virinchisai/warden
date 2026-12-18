@@ -82,7 +82,10 @@ class Rule:
 
 
 def _value_matches(pattern: str, value) -> bool:
-    if value is None:  # fail closed: an unknown value counts as matching the deny rule
+    if isinstance(value, list):
+        # One denied path rejects the entire change, including for negated globs.
+        return not value or any(_value_matches(pattern, item) for item in value)
+    if not isinstance(value, str):  # fail closed: an unknown value counts as matching the deny rule
         return True
     if pattern.startswith("!"):
         return not fnmatchcase(value, pattern[1:])
@@ -180,7 +183,7 @@ class Slip:
         )
 
     def to_token(self) -> str:
-        """Compact form for the X-Warden-Slip header: unpadded base64url of canonical JSON."""
+        """Compact form for inspection: unpadded base64url of canonical JSON."""
         return base64.urlsafe_b64encode(signer.canonical(self.to_dict())).decode().rstrip("=")
 
     @classmethod

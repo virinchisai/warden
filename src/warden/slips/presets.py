@@ -2,12 +2,24 @@
 
 from .models import Rule, Scope
 
+# Apply these even to previously issued slips and custom allow lists. An
+# unobservable path matches a deny, including indirect merges and ref rewrites.
+PATH_GUARDS = tuple(
+    Rule(action, {"path": pattern}, tripwire=True)
+    for action in ("contents:write", "contents:objects")
+    for pattern in (".[gG][iI][tT][hH][uU][bB]", ".[gG][iI][tT][hH][uU][bB]/**")
+)
+
+
 PRESETS: dict[str, dict] = {
     # A security agent fixing code: read, push to warden/* branches, open a PR. Never merge.
     "fix": {
-        "allow": ("metadata:read", "contents:read", "contents:objects", "contents:write", "pulls:read", "pulls:create"),
+        "allow": ("metadata:read", "contents:read", "contents:objects", "contents:branch", "contents:write", "pulls:read", "pulls:create"),
         "deny": (
             Rule("contents:write", {"branch": "!warden/*"}, tripwire=True),
+            Rule("contents:branch", {"branch": "!warden/*"}, tripwire=True),
+            Rule("pulls:create", {"head": "!warden/*"}, tripwire=True),
+            *PATH_GUARDS,
             Rule("pulls:merge", tripwire=True),
             Rule("pulls:review", {"event": "APPROVE"}, tripwire=True),
         ),

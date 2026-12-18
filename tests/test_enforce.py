@@ -28,7 +28,7 @@ def env(tmp_path):
         lookups.append((repo, number))
         return PR_BASES.get(number)
 
-    enforcer = Enforcer(tmp_path / "keys", tmp_path / "revocations.jsonl", lookup, clock=lambda: NOW + 5)
+    enforcer = Enforcer(tmp_path / "keys", tmp_path / "revocations.jsonl", lookup, clock=lambda: NOW + 5, approvers=frozenset({"alice@example.com"}))
     return enforcer, slip, lookups, tmp_path
 
 
@@ -67,7 +67,7 @@ def test_merge_base_lookup_error_fails_closed(env):
     def boom(repo, n):
         raise OSError("upstream down")
 
-    enforcer = Enforcer(tmp / "keys", tmp / "revocations.jsonl", boom, clock=lambda: NOW)
+    enforcer = Enforcer(tmp / "keys", tmp / "revocations.jsonl", boom, clock=lambda: NOW, approvers=frozenset({"alice@example.com"}))
     assert not decide(enforcer, slip, "PUT", "/repos/acme/api/pulls/2/merge").decision.allowed
 
 
@@ -111,14 +111,14 @@ def test_revocation_takes_effect_immediately(env):
 
 def test_expired_slip(env):
     _, slip, _, tmp = env
-    enforcer = Enforcer(tmp / "keys", tmp / "revocations.jsonl", lambda r, n: None, clock=lambda: NOW + 7200)
+    enforcer = Enforcer(tmp / "keys", tmp / "revocations.jsonl", lambda r, n: None, clock=lambda: NOW + 7200, approvers=frozenset({"alice@example.com"}))
     assert "expired" in decide(enforcer, slip, "GET", "/repos/acme/api/contents/x").decision.reason
 
 
-def test_non_json_body_gives_unknown_context(env):
+def test_non_json_body_rejected(env):
     enforcer, slip, _, _ = env
     o = decide(enforcer, slip, "POST", "/repos/acme/api/pulls", b"not json")
-    assert o.context == {"base": None} and o.decision.allowed  # no deny rule on pulls:create
+    assert o.decision.rule == "bad-request" and not o.decision.allowed
 
 
 def test_outcome_log_record_is_explainable(env):

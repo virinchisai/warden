@@ -23,7 +23,7 @@ def state(tmp_path):
         return issue_slip(agent, key, private, build_scope(["acme/api"], "fix"), 600, ts)
 
     def start():
-        enforcer = Enforcer(keys, path, lambda *_: "main", clock=lambda: 110)
+        enforcer = Enforcer(keys, path, lambda *_: "main", clock=lambda: 110, approvers=frozenset({"alice"}))
         enforcer.start()
         return enforcer
 

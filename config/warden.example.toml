@@ -13,9 +13,14 @@ keys_dir = "keys"
 data_dir = "data"
 
 [slips]
+# Local demonstrations trust the operator. See deploy/warden.toml for off-host security keys.
+approval_mode = "local"
+# Exact trusted human identities. With an organization policy, both lists must allow the issuer.
+approvers = ["alice@example.com"]
 default_ttl_seconds = 3600   # max 86400
 
 [proxy]
+branch_source = "main"
 host = "127.0.0.1"
 port = 8787
 upstream = "https://api.github.com"   # plain http allowed only for loopback (local stub)

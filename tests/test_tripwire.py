@@ -16,7 +16,7 @@ FIX = build_scope(["acme/api"], "fix")
 @pytest.mark.parametrize("branch,allowed", [("warden/fix-sha1", True), ("warden/a/b", True),
                                             ("main", False), ("feature", False), ("Warden/x", False), (None, False)])
 def test_fix_preset_writes_only_warden_branches(branch, allowed):
-    d = FIX.check("acme/api", "contents:write", {"branch": branch})
+    d = FIX.check("acme/api", "contents:write", {"branch": branch, "path": "src/app.py"})
     assert d.allowed is allowed
     assert d.tripwire is (not allowed)
 
@@ -24,7 +24,7 @@ def test_fix_preset_writes_only_warden_branches(branch, allowed):
 def test_fix_preset_merge_and_approve_trip():
     assert FIX.check("acme/api", "pulls:merge", {"base": "dev"}).tripwire
     assert FIX.check("acme/api", "pulls:review", {"event": "APPROVE"}).tripwire
-    assert FIX.check("acme/api", "pulls:create", {"base": "main"}).allowed
+    assert FIX.check("acme/api", "pulls:create", {"base": "main", "head": "warden/fix"}).allowed
 
 
 def test_plain_deny_does_not_trip():
@@ -78,10 +78,10 @@ def test_enforcer_revokes_on_tripwire(tmp_path):
     key, priv = new_key("alice@example.com", signer.DEFAULT_ALG, NOW)
     store.save_key(tmp_path / "keys", key, priv)
     slip = issue_slip("claude-code", key, priv, FIX, 600, NOW)
-    enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", lambda r, n: "main", clock=lambda: NOW + 5)
+    enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", lambda r, n: "main", clock=lambda: NOW + 5, approvers=frozenset({"alice@example.com"}))
     tok = slip.to_token()
 
-    assert enforcer.decide("POST", "/repos/acme/api/pulls", tok, "claude-code", b'{"base":"main"}').decision.allowed
+    assert enforcer.decide("POST", "/repos/acme/api/pulls", tok, "claude-code", b'{"base":"main","head":"warden/fix"}').decision.allowed
     o = enforcer.decide("PUT", "/repos/acme/api/pulls/1/merge", tok, "claude-code", b"{}")
     assert not o.decision.allowed and o.decision.tripwire and "Tripwire" in o.decision.reason
     assert slip.slip_id in store.load_revoked(tmp_path / "rev.jsonl")
@@ -114,7 +114,7 @@ def test_tripwire_cuts_off_every_slip_the_agent_holds(tmp_path):
     second = issue_slip("claude-code", key, priv, FIX, 600, NOW + 1)
     other_agent = issue_slip("codex", key, priv, FIX, 600, NOW + 1)
     clock = [NOW + 5]
-    enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", lambda r, n: "main", clock=lambda: clock[0])
+    enforcer = Enforcer(tmp_path / "keys", tmp_path / "rev.jsonl", lambda r, n: "main", clock=lambda: clock[0], approvers=frozenset({"alice@example.com"}))
 
     def get(slip, agent="claude-code"):
         return enforcer.decide("GET", "/repos/acme/api/pulls", slip.to_token(), agent, b"").decision
@@ -135,5 +135,11 @@ def test_tripwire_cuts_off_every_slip_the_agent_holds(tmp_path):
 def test_revocation_file_without_agent_field_still_loads(tmp_path):
     path = tmp_path / "rev.jsonl"
     path.write_text('{"slip_id": "s1", "revoked_by": "a", "reason": "", "ts": 1}\n')
+    from warden.slips import integrity
+
+    with pytest.raises(ValueError, match="integrity"):
+        store.load_revoked(path)
+    # The legacy record layout remains readable inside an authenticated snapshot.
+    integrity.write(path, path.read_bytes())
     revoked = store.load_revoked(path)
     assert "s1" in revoked and revoked.agents == {}

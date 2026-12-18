@@ -1,5 +1,6 @@
 # Secrets and runtime data: never commit
 keys/
+.*.warden-integrity/
 data/
 *.pem
 *.key
@@ -12,6 +13,11 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 *.egg-info/
+.coverage
+.coverage.*
+htmlcov/
+.mcp.json
+config/warden.toml
 dist/
 build/
 

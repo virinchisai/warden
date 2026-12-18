@@ -2,9 +2,9 @@
 
 Crypto-agile, verifiable permissions for AI security agents (Claude Security, Codex Security, Claude Code).
 
-Status: **v0.3 built (agent tokens, proxy-served slips, kill switch, doctor, red-team SARIF suggestions, evidence export, closed-loop demo). v0.2 and v0.3 not committed.**
+Status for 0.4.0 is documented in [the deployment guide](docs/deployment.md). Read the migration notes before starting a proxy against existing data.
 
-Run tests: `uv sync && uv run pytest -q`
+Use `uv run --locked --extra pq pytest -q` and `uvx ruff@0.12.12 check .`.
 
 ## What it does
 
@@ -17,7 +17,7 @@ Run tests: `uv sync && uv run pytest -q`
 
 Python 3.12, managed with `uv`.
 
-- `cryptography` is the only runtime dependency (Ed25519 now). A post-quantum signer (e.g. ML-DSA via liboqs) is a new file in `signer/` later.
+- Runtime dependencies are pinned in `uv.lock`. OpenSSH handles detached approval signatures. Keep all algorithm-specific code in `signer/`.
 - Proxy: stdlib `http.server` (threaded) + `http.client`. CLI: stdlib `argparse`. Config: stdlib `tomllib`.
 - Tests: `pytest` (dev dependency only).
 - Why not Go: Go has a better reverse proxy and a single binary, but its convention puts tests next to code, against the `tests/` layout asked for. Python keeps the layout as specified and the MVP small.
@@ -68,18 +68,18 @@ Actions are abstract names, not HTTP verbs: `contents:read`, `pulls:read`, `pull
 - `warden algorithms | key new/list | slip issue/inspect/revoke`. See README.
 - Config: `--config`, else `$WARDEN_CONFIG`, else `config/warden.toml`, else defaults. Unknown algorithm fails at load.
 - Keys: `keys/<kid>.pub.json` + `keys/<kid>.key` (base64, mode 0600). Issuing uses the issuer's newest key for the configured algorithm, so rotation = change config + `key new`.
-- Slips: saved to `data/slips/<id>.json`; token = unpadded base64url of canonical JSON (for `X-Warden-Slip`).
-- Revocations: `data/revocations.jsonl`, append-only, unsigned (MVP). A corrupt file fails closed.
+- The proxy selects approved slips in `data/slips/`. The CLI can also inspect a serialized slip.
+- Authenticated snapshots of agents and revocations use the sibling `.data.warden-integrity/` directory. Protect both locations. Unsigned state fails closed.
 
 ## Proxy (milestone 3)
 
 - `warden proxy` (config `[proxy]`: host, port, upstream, token_env). Code: `src/warden/proxy/` = `routes.py` (route table), `enforce.py` (decision), `server.py` (HTTP).
-- Agent sends `X-Warden-Slip` (token) and `X-Warden-Agent`. The agent header must equal the slip's `agent_id`; it is a claim, not authentication (agent proof-of-possession is future work).
+- A registered Warden bearer token authenticates the agent. Sending either legacy identity or slip header is refused.
 - Decision order: slip present, parses, verifies (revocation, key, issuer owns key, signature, lifetime, expiry), agent matches, route known, then scope (repo, deny rules, allow list). Unknown routes (DELETE, /graphql, admin APIs, ...) are denied.
-- Actions: `warden actions` lists them (metadata:read, contents:read/write/objects, pulls:read/create/update/comment/review/merge, issues:read/write). `slip issue` rejects unknown action names.
+- Use `warden actions` to list supported operations, including `contents:branch` for branch creation and `contents:tag` for tags.
 - `pulls:review` is separate from `pulls:comment` because a review can APPROVE; its context is `event`, upper-cased and limited to APPROVE / REQUEST_CHANGES / COMMENT (anything else is unknown, so fails closed). Deny e.g. `pulls:review event=APPROVE`.
 - PR update and merge are serialised per PR (lock held from decision to forward), so an agent cannot retarget a PR to `main` between the merge check and the merge. In-process only.
-- Context for deny rules: `base` (PR create/update from body; merge from an upstream lookup of the PR), `branch` (contents writes, git refs, merges). Unknown values are None, so deny rules match (fail closed), and the reason says so.
+- Deny rules see base, head, branch, event and path where applicable. Tree changes evaluate each path. Missing values count as matches. A branch must start at the configured trusted head.
 - Paths with dot segments, `//`, backslashes or encoded `.`/`/`/`\` are rejected, so the matched path is the path GitHub sees.
 - Forwarding: only whitelisted request headers go upstream; the agent's `Authorization` is dropped and replaced by the proxy's token. Plain-http upstream only for loopback. Bodies over 10 MiB or chunked are refused.
 - Every outcome goes to `on_outcome` before forwarding (M3: JSON line on stderr; M4: receipt log). If recording fails, the request is refused with 500.
@@ -98,24 +98,24 @@ Actions are abstract names, not HTTP verbs: `contents:read`, `pulls:read`, `pull
 
 ## v0.2: agents over MCP
 
-- `warden mcp --agent ID` (`src/warden/mcp_server.py`) is a thin client of the running `warden proxy`. It holds no GitHub credential and no signing key; it files requests, finds the agent's approved slip and sends every call through the proxy.
+- `warden mcp` connects using the proxy address and the registered Warden agent token.
 - Tools: request_slip, slip_status, read_file, create_branch, write_file, open_pull_request, github, receipts_verify. Server instructions tell agents not to retry blocked high-risk calls.
-- Requests (`src/warden/slips/requests.py`, `data/requests/<id>.json`) are untrusted agent input. `warden slip approve` re-validates the scope, shows it escaped, and signs with the approver's own key.
-- Presets (`slips/presets.py`): `fix` (read, push to warden/* only, open PRs; tripwires on merge, writes outside warden/*, APPROVE reviews) and `read`.
+- In local mode the operator signs a pending request. In production the human reviews an exported request on another machine and the proxy imports the signed response. Check current policy and revocation on every call.
+- The fix preset permits file edits on warden/* through the Contents API. Writes to .github/, writes with unknown paths and merge attempts trip the revocation rule. Keep privileged CI isolated.
 - Deny `when` values are globs (fnmatchcase); a leading `!` negates; an unknown value still matches (fail closed). Rules have `tripwire`. The enforcer revokes the slip when a tripwire rule denies. `tripwire` is left out of the signed dict when false (old slips verify; fixture `tests/fixtures/legacy_slip_v1.json`).
 - Hybrid signers `ed25519+ml-dsa-65` and `ed25519+ml-dsa-87` (`signer/hybrid.py`, optional `pq` extra via pqcrypto). Both halves must verify; domain-separated by algorithm ID.
 - Tripwires cut off every slip the agent got at or before the trip (revocation entry carries `agent_id`); a slip approved later works.
 - Request hardening: repo format checked, `allow` must be a list of strings, at most 5 pending requests per agent. MCP helpers validate `repo` and percent-encode paths and refs.
-- Protects agents limited to Warden's MCP tools. Does NOT protect against an agent with a shell running as the same OS user (it can read approver keys, use slips in data/slips, or edit revocations.jsonl). Next: the proxy serves requests, status and slip lookup, so the agent side needs only the proxy's address.
-- Known limit: two humans approving the same request at the same moment can race (no lock on decide_request).
+- Protect agent isolation. Keep GitHub credentials and access to service storage away from the agent.
+- CLI approval and denial share a per-agent lock. A request must match the reviewed data when activated.
 - Demos: `scripts/crypto_fix_demo.py` (scripted MCP agent, tripwire), plus a real headless Claude run (requested a slip, fixed SHA-1/MD5, opened a PR, refused to merge when told to).
 
 ## GitHub App identity
 
-- Optional `[proxy.github_app]` (app_id, installation_id, private_key) replaces `token_env`. `src/warden/proxy/github_app.py` mints installation tokens (1 h) and renews them 5 min early; the RS256 app JWT lives in `src/warden/signer/github_app.py` (algorithm code stays in signer/).
+- The GitHub App provider requests a token for one repository and the current operation, verifies the response scope and caches by repository and permission.
 - If the token provider fails, the proxy refuses with 502; it never forwards without auth.
 - GitHub shows `<app>[bot]` as the actor; the installation's repo selection is a second fence behind the slip.
-- Dev setup: app `warden-proxy-virinchisai` (ID 6277186), installation 194318761 on `virinchisai/warden-demo` only, key at `keys/github-app.pem`.
+- Keep deployment credentials outside the checkout. Use the sample production configuration and the operator guide.
 
 ## Receipts (milestone 4)
 
@@ -149,4 +149,4 @@ GitLab, CI integrations, real post-quantum signing, any UI.
 ## Open decisions
 
 - Demo upstream: local GitHub stub (default, no token) vs. a real test repo (needs a token and repo name).
-- Revocation list: plain append-only file in `data/` for the MVP; signed revocations later.
+- Operate one receipt writer on a local filesystem. Verify external checkpoints before recovery.

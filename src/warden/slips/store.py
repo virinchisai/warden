@@ -11,10 +11,12 @@ import fcntl
 import json
 import os
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 from warden import signer
 
+from . import integrity
 from .models import Key, Slip
 
 
@@ -22,6 +24,9 @@ def _write_private(path: Path, text: str) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    sync_dir(path.parent)
 
 
 def save_key(keys_dir: Path, key: Key, private_key: bytes) -> None:
@@ -32,8 +37,21 @@ def save_key(keys_dir: Path, key: Key, private_key: bytes) -> None:
 
 
 def load_keyring(keys_dir: Path) -> dict[str, Key]:
-    keys = (Key.from_dict(json.loads(p.read_text())) for p in sorted(Path(keys_dir).glob("*.pub.json")))
-    return {k.kid: k for k in keys}
+    files = sorted(Path(keys_dir).glob("*.pub.json"))
+    return dict(_keyring(tuple((p, integrity.fingerprint(p)) for p in files)))
+
+
+@lru_cache(maxsize=8)
+def _keyring(versions):
+    keys = (Key.from_dict(json.loads(p.read_text())) for p, _ in versions)
+    ring = {}
+    for key in keys:
+        if key.kid in ring or signer.key_id(key.alg, signer.b64d(key.public_key)) != key.kid:
+            raise ValueError("duplicate or inconsistent key identity")
+        ring[key.kid] = key
+    if any(integrity.fingerprint(p) != version for p, version in versions):
+        raise ValueError("keyring changed while reading")
+    return ring
 
 
 def load_private_key(keys_dir: Path, kid: str) -> bytes:
@@ -48,7 +66,7 @@ def find_signing_key(keys_dir: Path, owner: str, alg: str) -> Key | None:
 
 def save_slip(slips_dir: Path, slip: Slip) -> Path:
     slips_dir = Path(slips_dir)
-    # Owner-only: a slip works as a bearer credential until it expires.
+    # Owner-only: keep signed authorization records private.
     slips_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = slips_dir / f"{slip.slip_id}.json"
     _write_private(path, json.dumps(slip.to_dict(), indent=2) + "\n")
@@ -77,7 +95,6 @@ def _mark_initialized(lock: Path) -> None:
 
 def revoke(path: Path, slip_id: str, by: str, reason: str, now: int, agent_id: str = "") -> None:
     """Revoke one slip. With agent_id (tripwires), also revoke every slip that agent got at or before `now`."""
-    # shortcut: unsigned local file; sign revocations when the proxy runs on another host.
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     entry = {"slip_id": slip_id, "revoked_by": by, "reason": reason, "ts": now}
@@ -85,14 +102,11 @@ def revoke(path: Path, slip_id: str, by: str, reason: str, now: int, agent_id: s
         entry["agent_id"] = agent_id
     lock = path.with_suffix(".lock")
     with locked(lock):
-        if lock.stat().st_size and (not path.exists() or not path.stat().st_size):
+        previous = integrity.read(path)
+        if lock.stat().st_size and not previous:
             raise ValueError("revocation log missing or empty after initialization")
         _mark_initialized(lock)
-        with path.open("a") as f:
-            f.write(json.dumps(entry) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-            sync_dir(path.parent)
+        integrity.write(path, (previous or b"") + json.dumps(entry).encode() + b"\n")
 
 
 class Revoked(set):
@@ -111,15 +125,20 @@ def load_revoked(path: Path) -> Revoked:
     """Revoked slips. A corrupt file raises (fail closed), never yields a partial set."""
     path = Path(path)
     lock = path.with_suffix(".lock")
-    if not path.exists() and not lock.exists():
+    if not lock.exists() and integrity.read(path) is None:
         return Revoked()
     with locked(lock):
-        if not path.exists():
-            raise ValueError("revocation log missing after initialization")
-        lines = path.read_text().splitlines()
-        if not any(line.strip() for line in lines):
-            raise ValueError("revocation log empty after initialization")
+        content = integrity.read(path)
+        if not content:
+            raise ValueError("revocation log missing or empty after initialization")
         _mark_initialized(lock)
+    result = _parse_revoked(path, content)
+    return Revoked(result, result.agents)
+
+
+@lru_cache(maxsize=4)
+def _parse_revoked(path, content):
+    lines = content.decode().splitlines()
     revoked = Revoked()
     for n, line in enumerate(lines, 1):
         if not line.strip():
@@ -144,7 +163,8 @@ def locked(path: Path):
     """Exclusive inter-process lock on `path` (a lock file), for read-modify-write of shared state."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with open(path, "a") as f:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
             yield

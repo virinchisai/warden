@@ -17,7 +17,10 @@ from warden import proxy, signer
 from warden.receipts import ReceiptLog, read_receipts, verify_log
 from warden.receipts.checkpoint import anchor_for, publish, verify_bundle
 from warden.slips import PRESETS, agents, requests, Rule, Scope, Slip, build_scope, issue_slip, new_key, store, verify_slip
+from warden.slips import integrity
 from warden.transport import listener_host
+
+from . import approval
 
 
 class CliError(Exception):
@@ -69,6 +72,8 @@ def cmd_algorithms(cfg, args) -> int:
 
 
 def cmd_key_new(cfg, args) -> int:
+    if cfg.approval_mode != "local" and args.owner != cfg.receipt_signer:
+        raise CliError("enroll the approver's public key for detached approval")
     key, priv = new_key(args.owner, cfg.algorithm, int(time.time()))
     store.save_key(cfg.keys_dir, key, priv)
     print(f"{key.kid}  {key.alg}  {key.owner}")
@@ -91,11 +96,14 @@ def _checked(scope: Scope) -> Scope:
 
 
 def cmd_slip_issue(cfg, args) -> int:
+    if cfg.approval_mode != "local":
+        raise CliError("detached approval required")
     key = store.find_signing_key(cfg.keys_dir, args.issuer, cfg.algorithm)
     if key is None:
         raise CliError(f"no signing key for {args.issuer!r} with algorithm {cfg.algorithm!r}; run `warden key new`")
     rules = [*(_parse_deny(d) for d in args.deny), *(_parse_deny(d, tripwire=True) for d in args.tripwire)]
     scope = _checked(build_scope(args.repo, args.preset, args.allow, rules))
+    cfg.check_approver(args.issuer)
     cfg.policy.check_scope(scope, args.issuer)
     slip = issue_slip(
         args.agent, key, store.load_private_key(cfg.keys_dir, key.kid), scope,
@@ -109,7 +117,8 @@ def cmd_slip_issue(cfg, args) -> int:
 
 def cmd_slip_inspect(cfg, args) -> int:
     slip = _read_slip(args.slip)
-    decision = verify_slip(slip, store.load_keyring(cfg.keys_dir), int(time.time()), store.load_revoked(cfg.revocations))
+    decision = verify_slip(slip, store.load_keyring(cfg.keys_dir), int(time.time()), store.load_revoked(cfg.revocations),
+                           receipt_signer=cfg.receipt_signer, approvers=cfg.approvers, approval_mode=cfg.approval_mode)
     if args.json:
         print(json.dumps({"slip": slip.to_dict(), "decision": asdict(decision)}, indent=2))
     else:
@@ -139,12 +148,15 @@ def cmd_slip_requests(cfg, args) -> int:
 
 def cmd_slip_approve(cfg, args) -> int:
     """A human signs the agent's request with their own key. The request text is untrusted."""
+    if cfg.approval_mode != "local":
+        raise CliError("detached approval required, use slip export-request")
     req = requests.load_request(cfg.requests_dir, args.request_id)
     if req["status"] != "pending":
         raise CliError(f"request is already {req['status']}")
     scope = requests.request_scope(req)
     extra = tuple(_parse_deny(d, tripwire=True) for d in args.tripwire)  # the approver can only narrow
     scope = _checked(Scope(scope.repos, scope.allow, (*scope.deny, *extra)))
+    cfg.check_approver(args.issuer)
     cfg.policy.check_scope(scope, args.issuer)
     ttl = args.ttl or req["ttl_seconds"]
     rows = [("agent", req["agent_id"]), ("reason", req.get("reason", "")), ("repos", ", ".join(scope.repos)),
@@ -161,23 +173,23 @@ def cmd_slip_approve(cfg, args) -> int:
         raise CliError(f"no signing key for {args.issuer!r} with algorithm {cfg.algorithm!r}; run `warden key new`")
     agent = req["agent_id"]
     with store.locked(cfg.data_dir / f".approve-{agent}.lock"):  # one approval per agent at a time
-        if requests.load_request(cfg.requests_dir, args.request_id)["status"] != "pending":
+        if req["request_id"] != args.request_id or requests.load_request(cfg.requests_dir, args.request_id) != req:
             raise CliError("request was decided meanwhile")
         if agents.is_disabled(cfg.data_dir, agent):
             raise CliError(f"agent {agent!r} is disabled (kill switch); run `warden agent enable` first")
         now = int(time.time())
         slip = issue_slip(agent, key, store.load_private_key(cfg.keys_dir, key.kid), scope, ttl, now)
         # One active slip per agent. Revoke the old ones first: a crash leaves none active, never two.
-        for old in requests.active_slips(cfg.data_dir, agent, now):
-            store.revoke(cfg.revocations, old.slip_id, args.issuer, f"superseded by {slip.slip_id}", now)
-        store.save_slip(cfg.slips_dir, slip)
-        requests.decide_request(cfg.requests_dir, args.request_id, "approved", args.issuer, now, slip.slip_id)
+        approval.activate(cfg, req, slip, now)
     print(f"approved: slip {slip.slip_id}, expires {_ts(slip.expires_at)}")
     return 0
 
 
 def cmd_slip_deny(cfg, args) -> int:
-    requests.decide_request(cfg.requests_dir, args.request_id, "denied", args.by, int(time.time()))
+    req = requests.load_request(cfg.requests_dir, args.request_id)
+    requests.request_scope(req)
+    with store.locked(cfg.data_dir / f".approve-{req['agent_id']}.lock"):
+        requests.decide_request(cfg.requests_dir, args.request_id, "denied", args.by, int(time.time()))
     print(f"denied {args.request_id}")
     return 0
 
@@ -195,8 +207,22 @@ def cmd_actions(cfg, args) -> int:
 
 def build_proxy(cfg, token, quiet: bool = False):
     """Proxy server wired to the receipt log. Every decision is receipted before forwarding."""
-    from warden.proxy.server import log_outcome, pr_base_lookup
+    from warden.proxy.server import log_outcome, pr_base_lookup, source_lookup
 
+    if cfg.production:
+        from warden.proxy.github_app import GitHubAppToken
+
+        if cfg.proxy_host not in ("127.0.0.1", "::1") or not isinstance(token, GitHubAppToken):
+            raise CliError("production requires a loopback listener and GitHub App credentials")
+        if os.access(cfg.keys_dir, os.W_OK) or any(os.access(p, os.W_OK) for p in cfg.keys_dir.glob("*.pub.json")):
+            raise CliError("the production service must not be able to change trusted keys")
+        enrolled = set()
+        for candidate in store.load_keyring(cfg.keys_dir).values():
+            if candidate.owner in cfg.approvers and candidate.alg == signer.ssh.ALG:
+                signer.ssh.public_key(signer.b64d(candidate.public_key), hardware=True)
+                enrolled.add(candidate.owner)
+        if not cfg.approvers or cfg.approvers - enrolled:
+            raise CliError("enroll a security key for each configured production approver")
     key = store.find_signing_key(cfg.keys_dir, cfg.receipt_signer, cfg.algorithm)
     if key is None:
         raise CliError(
@@ -221,10 +247,13 @@ def build_proxy(cfg, token, quiet: bool = False):
 
         return finish if outcome.decision.allowed else None
 
-    enforcer = proxy.Enforcer(cfg.keys_dir, cfg.revocations, pr_base_lookup(cfg.upstream, token), policy=cfg.policy)
+    enforcer = proxy.Enforcer(cfg.keys_dir, cfg.revocations, pr_base_lookup(cfg.upstream, token), policy=cfg.policy,
+                              receipt_signer=cfg.receipt_signer, approvers=cfg.approvers,
+                              approval_mode=cfg.approval_mode, lookup_source=source_lookup(cfg.upstream, token, cfg.branch_source))
     from warden.proxy.agent_api import AgentAPI
 
-    agent_api = AgentAPI(cfg.data_dir, cfg.keys_dir, cfg.receipts_path, cfg.receipt_signer, checkpoint=cfg.checkpoint)
+    agent_api = AgentAPI(cfg.data_dir, cfg.keys_dir, cfg.receipts_path, cfg.receipt_signer, checkpoint=cfg.checkpoint,
+                         detached=cfg.approval_mode != "local")
     try:
         check = _verify_receipts(cfg)
         if not check.ok:
@@ -251,12 +280,11 @@ def cmd_proxy(cfg, args) -> int:
         from warden.proxy.github_app import GitHubAppToken
 
         token = GitHubAppToken(cfg.upstream, cfg.github_app_id, cfg.github_installation_id, cfg.github_app_key)
-        token()  # fail at start if the app key or installation is wrong
         print(f"GitHub identity: app {cfg.github_app_id}, installation {cfg.github_installation_id}", file=sys.stderr)
     else:
         token = os.environ.get(cfg.token_env)
         if not token:
-            print(f"warning: ${cfg.token_env} is not set; forwarding without a GitHub token", file=sys.stderr)
+            raise CliError(f"${cfg.token_env} is required when no GitHub App is configured")
     server, log = build_proxy(cfg, token)
     scheme = "https" if cert else "http"
     address = f"[{host}]" if ":" in host else host
@@ -299,9 +327,12 @@ def cmd_mcp(cfg, args) -> int:
 def cmd_doctor(cfg, args) -> int:
     from warden.doctor import run_checks
 
-    paths = [Path(p) for p in (args.keys_dir or [])] + [Path(p) for p in (args.data_dir or [])]
-    if not paths and not args.no_default_paths:
-        paths = [cfg.keys_dir, cfg.data_dir]
+    paths = [Path(p) for p in (args.keys_dir or [])]
+    data_paths = [Path(p) for p in (args.data_dir or [])]
+    if not paths and not data_paths and not args.no_default_paths:
+        paths, data_paths = [cfg.keys_dir], [cfg.data_dir]
+    paths.extend(data_paths)
+    paths.extend(integrity.directory(path) for path in data_paths)
     results = run_checks(dict(os.environ), paths, (args.proxy_host or cfg.proxy_host, args.proxy_port or cfg.proxy_port),
                          network=not args.offline, **_agent_tls(cfg, args))
     for level, check, detail in results:
@@ -463,6 +494,7 @@ def build_parser() -> argparse.ArgumentParser:
     key.add_parser("list", help="list public keys").set_defaults(fn=cmd_key_list)
 
     slip = sub.add_parser("slip", help="issue, inspect, revoke slips").add_subparsers(dest="slip_cmd", required=True)
+    approval.commands(key, slip)
     si = slip.add_parser("issue", help="sign a slip; prints the token")
     si.add_argument("--issuer", required=True, help="approving human; must own a key")
     si.add_argument("--agent", required=True, help="agent ID the slip is for")

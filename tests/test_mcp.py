@@ -32,6 +32,7 @@ def stack(tmp_path):
     cfg_path = tmp_path / "warden.toml"
     cfg_path.write_text(
         f'[paths]\nkeys_dir = "{tmp_path / "keys"}"\ndata_dir = "{tmp_path / "data"}"\n'
+        '[slips]\napprovers = ["alice@example.com"]\n'
         f'[proxy]\nport = 0\nupstream = "http://127.0.0.1:{gh.server_port}"\n'
     )
     for owner in ("alice@example.com", "warden-proxy"):
@@ -202,3 +203,21 @@ def test_unauthenticated_body_is_not_read(stack):
     reply = sock.recv(200)  # answered at once, without waiting for the 1 MB body
     sock.close()
     assert b" 401 " in reply
+
+
+@pytest.mark.parametrize("auth", ["", "wag_unknown", "legitimate"])
+def test_raw_slip_and_identity_headers_are_never_credentials(stack, auth):
+    from warden.slips import Slip
+
+    client, gh, cfg_path, cfg, port = stack
+    approve(cfg_path, client.request_slip([REPO], "inspect", preset="read")["request_id"])
+    slip = Slip.from_dict(json.loads(next(cfg.slips_dir.glob("*.json")).read_text()))
+    headers = {"X-Warden-Slip": slip.to_token(), "X-Warden-Agent": slip.agent_id}
+    if auth:
+        headers["Authorization"] = "Bearer " + (client._token if auth == "legitimate" else auth)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", f"/repos/{REPO}/pulls", headers=headers)
+        assert conn.getresponse().status == 401 and not gh.calls
+    finally:
+        conn.close()

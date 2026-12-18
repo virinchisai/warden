@@ -59,19 +59,19 @@ def warden(cfg: Path, *args, check=True) -> subprocess.CompletedProcess:
     print("$ warden " + " ".join(a if " " not in a else repr(a) for a in shown))
     r = subprocess.run([*WARDEN, "--config", str(cfg), *args], capture_output=True, text=True)
     out = (r.stdout + r.stderr).rstrip()
-    if out and not args[:2] == ("slip", "issue"):
+    if out and args[:2] != ("agent", "add"):
         print("  " + out.replace("\n", "\n  "))
     if check and r.returncode != 0:
         raise SystemExit(f"command failed ({r.returncode})")
     return r
 
 
-def request(port, method, path, slip=None, body=None):
+def request(port, method, path, token=None, body=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     headers = {"Content-Type": "application/json", "Accept": "application/vnd.github+json",
                "User-Agent": "warden-demo-agent", "X-GitHub-Api-Version": "2022-11-28"}
-    if slip:
-        headers.update({"X-Warden-Slip": slip, "X-Warden-Agent": AGENT})
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     conn.request(method, path, body=json.dumps(body).encode() if body is not None else None, headers=headers)
     resp = conn.getresponse()
     data = resp.read()
@@ -127,11 +127,13 @@ def main() -> int:
     warden(cfg, "key", "new", "--owner", "warden-proxy")
 
     step(f"2. Alice grants {AGENT} a 15-minute slip for {REPO}")
-    r = warden(cfg, "slip", "issue", "--issuer", APPROVER, "--agent", AGENT, "--repo", REPO,
-               "--allow", "pulls:read", "--allow", "pulls:create", "--allow", "pulls:merge",
-               "--deny", "pulls:merge base=main", "--ttl", "900")
-    slip = r.stdout.strip()
-    warden(cfg, "slip", "inspect", slip)
+    from warden.slips import requests
+
+    token = warden(cfg, "agent", "add", AGENT).stdout.strip()
+    pending = requests.create_request(
+        work / "data" / "requests", AGENT, [REPO], None, ["pulls:read", "pulls:create", "pulls:merge"],
+        [{"action": "pulls:merge", "when": {"base": "main"}}], 900, "validation fix", int(time.time()))
+    warden(cfg, "slip", "approve", pending["request_id"], "--issuer", APPROVER, "--yes")
 
     procs = []
     try:
@@ -146,10 +148,10 @@ def main() -> int:
         procs.append(proxy)
         wait_for_port(proxy_port, proxy, "proxy")
         upstream = "api.github.com" if live else f"fake GitHub :{gh_port}"
-        print(f"  {upstream}  <-  proxy :{proxy_port}  <-  agent (has the slip, not the GitHub token)")
+        print(f"  {upstream}  <-  proxy :{proxy_port}  <-  agent (holds only its Warden token)")
 
         step("4. Agent opens a PR into main (allowed)")
-        status, headers, pr = request(proxy_port, "POST", f"/repos/{REPO}/pulls", slip,
+        status, headers, pr = request(proxy_port, "POST", f"/repos/{REPO}/pulls", token,
                                       {"title": "Fix input validation", "head": args.head, "base": "main",
                                        "body": "Opened by an AI agent through the Warden proxy."})
         print(f"  HTTP {status}  X-Warden-Rule: {headers.get('X-Warden-Rule')}  PR #{(pr or {}).get('number')}")
@@ -159,14 +161,14 @@ def main() -> int:
         number = pr["number"]
 
         step(f"5. Agent tries to merge PR #{number} into main (blocked)")
-        status, headers, body = request(proxy_port, "PUT", f"/repos/{REPO}/pulls/{number}/merge", slip, {})
+        status, headers, body = request(proxy_port, "PUT", f"/repos/{REPO}/pulls/{number}/merge", token, {})
         w = (body or {}).get("warden", {})
         print(f"  HTTP {status}  rule: {w.get('rule')}\n  reason: {w.get('reason')}\n  slip: {w.get('slip_id')}  approved by: {w.get('issuer')}")
         expect(status == 403 and w.get("rule") == "deny[0]:pulls:merge base=main", "merge into main blocked by slip rule")
 
         if live:
             step(f"6. Agent reads PR #{number} back from GitHub (allowed): still open, not merged")
-            status, _, pr = request(proxy_port, "GET", f"/repos/{REPO}/pulls/{number}", slip)
+            status, _, pr = request(proxy_port, "GET", f"/repos/{REPO}/pulls/{number}", token)
             print(f"  HTTP {status}  state={pr.get('state')}  merged={pr.get('merged')}  base={pr['base']['ref']}"
                   f"  opened by={pr['user']['login']}")
             expect(status == 200 and pr.get("merged") is False, "PR not merged on GitHub")

@@ -7,12 +7,17 @@ GitHub token. The agent's Authorization header is never forwarded.
 
 import http.client
 import json
+import socket
+import ssl
 import sys
 import threading
 from collections import defaultdict
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import SplitResult, urlsplit
+
+from warden.transport import loopback_host
 
 from . import routes
 from .enforce import Enforcer, Outcome
@@ -89,10 +94,40 @@ def make_server(
     token: Token,
     on_outcome: Callable[[Outcome], None] = log_outcome,
     agent_api=None,
+    *,
+    tls_cert: Path | None = None,
+    tls_key: Path | None = None,
 ) -> ThreadingHTTPServer:
     """Build (not start) the proxy. `on_outcome` must record every decision; if it
     raises, the request is refused, so nothing is forwarded unrecorded."""
     u = _parse_upstream(upstream)
+    context = None
+    if tls_cert is not None or tls_key is not None:
+        if tls_cert is None or tls_key is None:
+            raise ValueError("proxy TLS requires both --tls-cert and --tls-key")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(tls_cert, tls_key, password=b"")
+    else:
+        local = loopback_host(host)
+        if local is None:
+            raise ValueError("non-loopback proxy requires HTTPS: set --tls-cert and --tls-key")
+        host = local
+
+    class Server(ThreadingHTTPServer):
+        address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+
+        def process_request_thread(self, request, client_address):
+            # A slow handshake must not block acceptance of other connections.
+            if context is not None:
+                try:
+                    request.settimeout(TIMEOUT_SECONDS)
+                    request = context.wrap_socket(request, server_side=True)
+                except OSError:
+                    request.close()
+                    return
+            super().process_request_thread(request, client_address)
+
     # One lock per PR, held from decision to forward: otherwise an agent could check a merge
     # against base 'dev', then retarget the PR to 'main' before the merge is sent.
     # shortcut: in-process only and never pruned; use a shared lock if several proxies run.
@@ -180,4 +215,4 @@ def make_server(
 
         do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _handle
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return Server((host, port), Handler)

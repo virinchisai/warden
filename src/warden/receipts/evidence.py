@@ -14,7 +14,8 @@ from pathlib import Path
 
 from warden.slips import Slip, requests, store
 
-from .log import read_receipts, verify_log
+from .log import verify_entries
+from .model import Receipt
 
 CONTROLS = [
     {"framework": "SOC 2", "control": "CC6.1 Logical access",
@@ -30,20 +31,21 @@ CONTROLS = [
 ]
 
 LIMITS = [
-    "The hash chain shows receipts were not edited, removed or reordered; it cannot show that none were cut "
-    "from the end. Compare log.head with a copy stored elsewhere.",
+    "Tail removal is detectable only through a trusted checkpoint kept separately. "
+    "Approvals and summaries are export metadata. Only the receipts carry proxy signatures.",
     "Receipts cover only calls that went through Warden. Run `warden doctor` in the agent's environment to "
     "check it had no other route to GitHub.",
 ]
 
 
 def build_bundle(data_dir: Path, keys_dir: Path, receipts_path: Path, receipt_signer: str,
-                 slip_id: str | None = None, now: int | None = None) -> dict:
+                 slip_id: str | None = None, now: int | None = None, *, anchor=None) -> dict:
     data_dir = Path(data_dir)
     keyring = store.load_keyring(keys_dir)
-    check = verify_log(receipts_path, keyring, receipt_signer)
+    lines = receipts_path.read_text().splitlines() if receipts_path.exists() else []
+    check = verify_entries(lines, keyring, receipt_signer, anchor=anchor)
     try:
-        all_receipts = read_receipts(receipts_path)
+        all_receipts = [Receipt.from_dict(json.loads(line)) for line in lines]
     except (ValueError, TypeError):  # unreadable line: verification already reports where
         all_receipts = []
     receipts = [r for r in all_receipts if slip_id in (None, r.slip_id)]

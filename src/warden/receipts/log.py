@@ -13,7 +13,7 @@ import json
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -79,21 +79,27 @@ class ReceiptLog:
         self._f.close()  # also releases the lock
 
 
-def verify_log(path: Path, keyring: dict[str, Key], signer_owner: str) -> LogCheck:
+def verify_log(path: Path, keyring: dict[str, Key], signer_owner: str, *, anchor=None) -> LogCheck:
     """Check every receipt: order, chain link, hash, signing key and signature.
     Only keys owned by `signer_owner` (the proxy) may sign receipts; an approver's
     key in the same keyring must not be able to forge one."""
     path = Path(path)
-    if not path.exists():
-        return LogCheck(True, 0, "")
+    lines = path.read_text().splitlines() if path.exists() else []
+    return verify_entries(lines, keyring, signer_owner, anchor=anchor)
+
+
+def verify_entries(entries: Iterable[str | dict], keyring: dict[str, Key], signer_owner: str,
+                   *, anchor: tuple[int, str] | None = None) -> LogCheck:
+    """Verify one snapshot. A trusted checkpoint must be a prefix of this chain."""
     prev, count = "", 0
+    pending = {}
 
     def fail(msg: str) -> LogCheck:
         return LogCheck(False, count, prev, msg)
 
-    for n, line in enumerate(path.read_text().splitlines(), 1):
+    for n, line in enumerate(entries, 1):
         try:
-            r = Receipt.from_dict(json.loads(line))
+            r = Receipt.from_dict(json.loads(line) if isinstance(line, str) else line)
         except (ValueError, TypeError) as e:
             return fail(f"line {n}: unreadable receipt ({e})")
         where = f"line {n}, seq {r.seq}"
@@ -118,5 +124,18 @@ def verify_log(path: Path, keyring: dict[str, Key], signer_owner: str) -> LogChe
             return fail(f"{where}: {e}")
         except ValueError:
             return fail(f"{where}: key {r.kid!r} has a malformed public key")
+        identity = (r.agent_id, r.issuer, r.slip_id, r.method, r.path, r.repo, r.action)
+        if r.decision == "allow":
+            pending[r.hash] = identity
+        elif r.decision == "result":
+            link = r.context.get("decision_hash")
+            if not isinstance(link, str) or pending.pop(link, None) != identity:
+                return fail(f"{where}: missing, duplicate or mismatched decision for result")
+        elif r.decision != "deny":
+            return fail(f"{where}: unknown receipt type")
         prev, count = r.hash, count + 1
+        if anchor and count == anchor[0] and prev != anchor[1]:
+            return fail(f"{where}: trusted checkpoint mismatch")
+    if anchor and count < anchor[0]:
+        return fail("log shorter than trusted checkpoint")
     return LogCheck(True, count, prev)

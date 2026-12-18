@@ -11,6 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from warden.receipts import verify_log
+from warden.receipts.checkpoint import anchor_for
 from warden.slips import agents, requests, store
 
 PREFIX = "/_warden/"
@@ -19,7 +20,8 @@ _REQ = re.compile(r"/_warden/requests/([0-9a-f]{32})")
 
 class AgentAPI:
     def __init__(self, data_dir: Path, keys_dir: Path, receipts_path: Path, receipt_signer: str,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time, *, checkpoint: Path | None = None):
+        self.checkpoint = checkpoint
         self.data_dir, self.keys_dir = Path(data_dir), Path(keys_dir)
         self.receipts_path, self.receipt_signer, self.clock = Path(receipts_path), receipt_signer, clock
 
@@ -61,7 +63,8 @@ class AgentAPI:
                 return 200, (requests.describe_slip(self.data_dir, slip, now) if slip
                              else {"status": "none", "next": "call request_slip"})
             if method == "GET" and path == "/_warden/receipts/verify":
-                check = verify_log(self.receipts_path, store.load_keyring(self.keys_dir), self.receipt_signer)
+                check = verify_log(self.receipts_path, store.load_keyring(self.keys_dir), self.receipt_signer,
+                                   anchor=anchor_for(self.checkpoint, self.receipt_signer))
                 return 200, {"ok": check.ok, "count": check.count, "head": check.head, "error": check.error}
         except (ValueError, KeyError, TypeError) as e:
             return 400, {"error": str(e)}

@@ -15,6 +15,7 @@ from pathlib import Path
 from warden import config as config_mod
 from warden import proxy, signer
 from warden.receipts import ReceiptLog, read_receipts, verify_log
+from warden.receipts.checkpoint import anchor_for, publish, verify_bundle
 from warden.slips import PRESETS, agents, requests, Rule, Scope, Slip, build_scope, issue_slip, new_key, store, verify_slip
 from warden.transport import listener_host
 
@@ -223,8 +224,11 @@ def build_proxy(cfg, token, quiet: bool = False):
     enforcer = proxy.Enforcer(cfg.keys_dir, cfg.revocations, pr_base_lookup(cfg.upstream, token), policy=cfg.policy)
     from warden.proxy.agent_api import AgentAPI
 
-    agent_api = AgentAPI(cfg.data_dir, cfg.keys_dir, cfg.receipts_path, cfg.receipt_signer)
+    agent_api = AgentAPI(cfg.data_dir, cfg.keys_dir, cfg.receipts_path, cfg.receipt_signer, checkpoint=cfg.checkpoint)
     try:
+        check = _verify_receipts(cfg)
+        if not check.ok:
+            raise CliError(f"cannot resume receipt log: {check.error}")
         server = proxy.make_server(cfg.proxy_host, cfg.proxy_port, enforcer, cfg.upstream, token, record, agent_api,
                                    tls_cert=cfg.tls_cert, tls_key=cfg.tls_key)
         try:
@@ -369,20 +373,32 @@ def cmd_receipts_list(cfg, args) -> int:
 def cmd_receipts_export(cfg, args) -> int:
     from warden.receipts.evidence import build_bundle
 
-    bundle = build_bundle(cfg.data_dir, cfg.keys_dir, cfg.receipts_path, cfg.receipt_signer, args.slip)
-    text = json.dumps(bundle, indent=2, sort_keys=True)
+    bundle = build_bundle(cfg.data_dir, cfg.keys_dir, cfg.receipts_path, cfg.receipt_signer, args.slip,
+                          anchor=anchor_for(cfg.checkpoint, cfg.receipt_signer))
+    if args.checkpoint_out:
+        if not args.out:
+            raise CliError("--checkpoint-out requires --out")
+        publish(bundle, Path(args.out), args.checkpoint_out, cfg.receipt_signer)
+        print(f"keep the trusted checkpoint separately: {args.checkpoint_out}")
+    elif args.out:
+        Path(args.out).write_text(json.dumps(bundle, indent=2, sort_keys=True) + "\n")
     if args.out:
-        Path(args.out).write_text(text + "\n")
         s = bundle["summary"]
         print(f"wrote {args.out}: {s['receipts']} receipts ({s['denied']} blocked, {s['tripwires']} tripwires), "
               f"log verified={bundle['log']['verified']}, head {bundle['log']['head'] or '(empty)'}")
     else:
-        print(text)
+        print(json.dumps(bundle, indent=2, sort_keys=True))
     return 0 if bundle["log"]["verified"] else 1
 
 
+def _verify_receipts(cfg, checkpoint=None):
+    anchor = anchor_for(checkpoint or cfg.checkpoint, cfg.receipt_signer)
+    return verify_log(cfg.receipts_path, store.load_keyring(cfg.keys_dir), cfg.receipt_signer, anchor=anchor)
+
+
 def cmd_receipts_verify(cfg, args) -> int:
-    check = verify_log(cfg.receipts_path, store.load_keyring(cfg.keys_dir), cfg.receipt_signer)
+    check = verify_bundle(args.bundle, args.checkpoint) if args.rc_cmd == "verify-bundle" else _verify_receipts(
+        cfg, args.checkpoint)
     if check.ok:
         print(f"OK: {check.count} receipts verified; head {check.head or '(empty)'}")
         return 0
@@ -474,10 +490,17 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--limit", type=int, help="only the last N matches")
     rl.add_argument("--json", action="store_true", help="one JSON receipt per line")
     rl.set_defaults(fn=cmd_receipts_list)
-    rc.add_parser("verify", help="verify order, hash chain and signatures").set_defaults(fn=cmd_receipts_verify)
+    rv = rc.add_parser("verify", help="verify order, hash chain and signatures")
+    rv.add_argument("--checkpoint", type=Path, help="require the trusted prefix to still be present")
+    rv.set_defaults(fn=cmd_receipts_verify)
+    rb = rc.add_parser("verify-bundle", help="verify exported evidence offline using a trusted checkpoint")
+    rb.add_argument("bundle", type=Path)
+    rb.add_argument("--checkpoint", required=True, type=Path)
+    rb.set_defaults(fn=cmd_receipts_verify)
     re_ = rc.add_parser("export", help="evidence bundle (JSON) for auditors and compliance reports")
     re_.add_argument("--out", help="file to write (default: stdout)")
     re_.add_argument("--slip", help="only this slip's approvals and receipts")
+    re_.add_argument("--checkpoint-out", type=Path, help="create a new independent checkpoint for a full --out export")
     re_.set_defaults(fn=cmd_receipts_export)
 
     sq = slip.add_parser("requests", help="list slip requests from agents (pending by default)")
@@ -506,6 +529,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if getattr(args, "rc_cmd", None) == "verify-bundle":
+            return args.fn(None, args)  # independent of the local proxy configuration and key store
         return args.fn(config_mod.load(args.config), args)
     except (CliError, ValueError, OSError, RuntimeError) as e:
         print(_safe(f"error: {e}"), file=sys.stderr)  # errors can quote agent-supplied text

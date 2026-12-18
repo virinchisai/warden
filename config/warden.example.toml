@@ -41,6 +41,8 @@ token_env = "GITHUB_TOKEN"            # env var with the proxy's GitHub token; a
 # Key owner whose newest key (for [signing] algorithm) signs receipts.
 # Create it once: warden key new --owner warden-proxy
 signer = "warden-proxy"
+# Optional trusted checkpoint supplied by the auditor. Verify on start and with receipts verify.
+# checkpoint = "/etc/warden/trusted/checkpoint.json"
 
 # Optional organization policy. When enabled, only listed combinations can be
 # signed or used, even for slips issued earlier. Use exact repos and issuers.

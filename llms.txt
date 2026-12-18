@@ -8,10 +8,12 @@
 - [README.md](README.md): quick start, MCP setup, deployment rule
 - MCP server: `warden mcp` (stdio), with `WARDEN_AGENT_TOKEN` from `warden agent add <id>`. Tools: request_slip, slip_status, read_file, create_branch, write_file, open_pull_request, github, receipts_verify
 
+Production uses off-host security-key approvals. See [the deployment guide](docs/deployment.md) for trusted enrollment, CI isolation and migration.
+
 ## Concepts
 
 - Slip: who approved, which agent, which repos, which actions, deny rules, tripwires, expiry. Signed by the approver's key.
-- Presets: `fix` (read, push to warden/*, open PRs, never merge), `read`.
+- Presets: `fix` (read, edit allowed files on warden/*, open PRs, never merge), `read`.
 - Tripwire: a deny rule that also revokes the slip.
 - Receipt: a signed, hash-chained record of every allowed or blocked call; `warden receipts export` bundles them as evidence.
 - Red-team findings: `warden suggest findings.sarif` turns SARIF 2.1 findings into tripwires.

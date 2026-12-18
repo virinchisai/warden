@@ -1,6 +1,6 @@
 # 🛡️ Warden
 
-**Permission slips for AI agents on GitHub.** Let an agent propose a fix while a human controls what reaches the repository. Warden checks GitHub REST calls against signed, short-lived permissions, blocks prohibited actions and records decisions and upstream results in a tamper-evident log.
+**Permission slips for AI agents on GitHub.** Authorize one agent to prepare a fix on a limited branch and leave merging to a human. Warden checks GitHub REST calls against signed, short-lived permissions, blocks prohibited actions and records decisions and upstream results in a tamper-evident log.
 
 [![Warden demo showing an approved fix, an open pull request, a blocked merge, revoked access and offline verification of 14 signed receipts](docs/media/warden-demo.gif)](docs/media/warden-demo.mp4)
 
@@ -37,7 +37,7 @@ flowchart LR
     W -- "4. signed receipt<br/>for every call" --> R[("🧾 Receipt log")]
 ```
 
-Warden sits between the agent and GitHub. Keep GitHub credentials and signing keys on the proxy host and restrict the agent's direct network access. The [deployment guide](docs/deployment.md) describes the isolation Warden depends on.
+Warden sits between the agent and GitHub. Keep the GitHub App and receipt keys on the isolated proxy, human signing keys on separate workstations, and direct GitHub credentials away from agents. The [deployment guide](docs/deployment.md) describes the isolation Warden depends on.
 
 ### One request, start to finish
 
@@ -50,7 +50,7 @@ sequenceDiagram
     participant G as GitHub
     A->>W: request_slip(repo, preset "fix", reason)
     W-->>A: pending, ask a human
-    H->>W: warden slip approve (signs with own key)
+    H->>W: Review and sign the request
     A->>W: write fix to warden/fix-weak-hashes
     W->>G: allowed, forwarded with Warden's credential
     A->>W: open pull request
@@ -144,8 +144,11 @@ uv run --extra pq python scripts/closed_loop_demo.py
 | Action | Result |
 |---|---|
 | Read code, branches, PRs | ✅ allowed |
-| Create a branch named `warden/...` and commit to it | ✅ allowed |
-| Open a pull request | ✅ allowed |
+| Create a `warden/...` branch from the configured source head | ✅ allowed |
+| Update a file on `warden/*` through the Contents API | ✅ allowed |
+| Write `.github/`, publish an opaque commit or move a ref | ⛔ blocked |
+| Create a tag | ⛔ denied without revoking the slip |
+| Open a pull request from a local `warden/*` branch | ✅ allowed |
 | Write to `main` or any branch outside `warden/*` | ⛔ blocked + tripwire |
 | Merge a pull request | ⛔ blocked + tripwire |
 | Approve a pull request review | ⛔ blocked + tripwire |
@@ -157,21 +160,26 @@ uv run --extra pq python scripts/closed_loop_demo.py
 
 ## 🔌 Use it with your agent
 
-For a team pilot, follow the [Linux deployment guide](docs/deployment.md) with [a systemd service](deploy/warden.service), [GitHub App and policy settings](deploy/warden.toml), health checks and a recovery procedure.
+**For a team**, use the [single-host deployment guide](docs/deployment.md), [systemd unit](deploy/warden.service), [Nginx endpoint](deploy/warden.nginx.conf) and [production configuration](deploy/warden.toml). The reference setup requires hardware-backed approval from a separate workstation. It starts read-only until each repository's CI has been reviewed. Complete the [release checks](docs/deployment.md#7-release-checks) on your target infrastructure.
+
+**Upgrading to 0.4.0** requires [fresh state and new approvals](docs/deployment.md#6-upgrade-from-an-unsigned-installation). The proxy rejects unsigned agent or revocation records and raw slip headers. Plan the cutover before starting the new binary.
 
 **Remote agents require HTTPS.** Warden allows plain HTTP only on loopback (`localhost`, `127.0.0.1`, or `::1`). The local demos work unchanged. If you used remote HTTP, configure the proxy certificate and the agent's trust settings together before reconnecting. The client never falls back to HTTP after a TLS failure.
 
 <details>
-<summary><b>1. On the Warden host</b> (a separate OS user or machine from the agent)</summary>
+<summary><b>1. Local evaluation on the Warden host</b> (a separate OS user or machine from the agent)</summary>
 
 ```bash
-uv sync --extra pq
+uv sync --locked --extra pq
+# For a fresh checkout only. Preserve any existing configuration.
+cp -n config/warden.example.toml config/warden.toml
+# Edit [slips] approvers to include your exact issuer, for example you@example.com.
 uv run warden key new --owner you@example.com     # your approver key
 uv run warden key new --owner warden-proxy        # signs the receipts
 uv run warden agent add claude-code               # prints the agent's token, once
 ```
 
-Give the proxy a GitHub App credential (recommended, see `[proxy.github_app]` in [the example config](config/warden.example.toml)) or set `GITHUB_TOKEN` on the proxy host.
+Give the proxy a GitHub App credential through `[proxy.github_app]` in [the example config](config/warden.example.toml). For isolated development you can set `GITHUB_TOKEN` on the proxy host. A static token carries its original permissions. Only App mode narrows credentials per request.
 
 For a local agent under a separate OS user, start the proxy with `uv run warden proxy`. It listens on `127.0.0.1:8787` by default.
 
@@ -216,7 +224,7 @@ The agent now has these tools:
 </details>
 
 <details>
-<summary><b>3. Approving, watching and stopping</b> (on the Warden host)</summary>
+<summary><b>3. Local approval, monitoring and revocation</b> (on the Warden host)</summary>
 
 ```bash
 uv run warden slip requests                                   # what agents are asking for
@@ -228,7 +236,9 @@ uv run warden agent disable claude-code --by you@example.com  # kill switch
 uv run warden receipts export --out evidence.json             # evidence bundle for auditors
 ```
 
-Approving a new slip for an agent replaces its old one, so each agent has exactly one active slip.
+A new approval replaces the previous active slip. Production uses [export, sign and import](docs/deployment.md#approve-a-request). An administrator enrolls only a public key and the approver verifies the request on their own workstation.
+
+For additional file restrictions, a local approver can add `--tripwire 'contents:write path=!src/**'` and `--tripwire 'contents:objects path=!src/**'`. Each tree entry is checked. A missing path matches a deny rule. Git tree creation cannot publish an arbitrary commit through Warden. Use the Contents API for file changes.
 
 </details>
 
@@ -239,14 +249,16 @@ Approving a new slip for an agent replaces its old one, so each agent has exactl
 | ✅ Protected | ⚠️ Not protected |
 |---|---|
 | An agent that holds only its Warden token, even one hijacked by prompt injection: it can do only what its slip allows | An agent running as the **same OS user** as Warden: it could read the approver's keys |
-| Merging, writing to `main`, approving reviews: blocked, and the agent loses its access | Work done with a credential Warden never sees |
+| Under `fix`, merging, writing to `main` or approving a review revokes access | Work done with a credential Warden never sees |
+| Writes to `.github/` and unknown file paths are denied | Agent-controlled code can run in existing CI. [Isolate CI and protect secrets](docs/deployment.md#review-ci-before-enabling-writes) |
+| Authenticated agent and revocation files detect changes and rollback relative to protected tags | An administrator who controls the service or both state locations |
 | Verification detects changes inside the chain. A trusted checkpoint detects removal through its recorded head | Removal of newer receipts after the last independent checkpoint |
 | Warden itself down: calls fail closed, nothing goes through unrecorded | |
 
 <details>
 <summary><b>How to deploy it safely</b></summary>
 
-- Run the proxy, keys and `data/` as a **different OS user** (or on another machine) from the agent.
+- Run the proxy, service keys, `data/` and sibling integrity directory as a **different OS user** (or on another machine) from the agent.
 - Run `warden doctor` in the agent's environment. It fails if:
   - a GitHub token is in the environment;
   - `gh` is logged in;
@@ -270,7 +282,7 @@ uv run --locked --extra pq pytest -q
 uvx ruff@0.12.12 check .
 ```
 
-`keys/` and `data/` are created on first use and are gitignored. Config is read from `--config`, then `$WARDEN_CONFIG`, then `config/warden.toml`.
+`keys/`, `data/` and `.data.warden-integrity/` are created on first use and ignored by Git. Protect the integrity directory separately from data. Config is read from `--config`, then `$WARDEN_CONFIG`, then `config/warden.toml`.
 
 </details>
 
@@ -282,6 +294,10 @@ uv run warden algorithms                 # signing algorithms available
 uv run warden actions                    # actions a slip can allow or deny
 uv run warden key new --owner <who>      # approver or proxy key
 uv run warden key list
+uv run warden key enroll --owner <who> --public-key <file.pub>
+uv run warden slip export-request <id> --out request.json
+uv run warden slip sign request.json --issuer <who> --ssh-key <key> --out approval.json
+uv run warden slip import approval.json
 uv run warden agent add|list|disable|enable <id>
 uv run warden slip requests | approve | deny
 uv run warden slip issue --issuer you@example.com --agent claude-code --repo acme/api --preset fix
@@ -315,10 +331,11 @@ For a local HTTP proxy, a request to open a pull request looks like this.
 ```bash
 curl -X POST http://127.0.0.1:8787/repos/acme/api/pulls \
   -H "Authorization: Bearer $WARDEN_AGENT_TOKEN" \
+  -H "Content-Type: application/json" \
   -d '{"title":"Fix","head":"warden/fix","base":"main"}'
 ```
 
-Blocked calls return 403 with a JSON `warden` object naming the slip, the rule and the reason. Agent endpoints live under `/_warden/` (`requests`, `slip`, `receipts/verify`).
+Authentication failures, including requests with legacy `X-Warden-Slip` or `X-Warden-Agent` headers, return 401. Policy denials return 403 with a JSON `warden` object naming the slip, the rule and the reason. Agent endpoints live under `/_warden/` (`requests`, `slip`, `receipts/verify`).
 
 </details>
 
@@ -343,7 +360,7 @@ uv run python scripts/demo.py --live OWNER/REPO --head BRANCH \
 <summary><b>Rotating the signing algorithm (e.g. to post-quantum)</b></summary>
 
 1. Set `[signing] algorithm` in the config, for example to `ed25519+ml-dsa-65` or `ed25519+ml-dsa-87`.
-2. Run `warden key new --owner <approver>` for each approver.
+2. In local mode, run `warden key new --owner <approver>` for each approver. Detached OpenSSH enrollment is independent of the receipt algorithm.
 3. Run `warden key new --owner warden-proxy` for receipts, then restart the proxy.
 4. Issue new slips. Old slips and receipts keep verifying with the algorithm recorded on each one.
 
@@ -353,7 +370,7 @@ uv run python scripts/demo.py --live OWNER/REPO --head BRANCH \
 <summary><b>FAQ</b></summary>
 
 **Why not just use branch protection?**
-Branch protection is per repo, fixed, and applies to everyone. A slip is per agent and per task, and expires in minutes. It also covers things rulesets can't, such as approving reviews and work across repos, and it records who approved each action. Use both.
+Use GitHub rulesets to enforce required reviews. A Warden slip limits an individual agent to a particular task, repository and lifetime. Its signed receipts show which human authorized the task and what reached GitHub.
 
 **What happens if an agent is hijacked by a prompt injection?**
 It can still only do what its slip allows. If it tries a tripwire action, such as merging, it loses access immediately and the attempt is recorded.

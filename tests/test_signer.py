@@ -93,3 +93,36 @@ def test_key_id_is_stable_and_key_specific():
     _, pub2 = s.generate()
     kid = signer.key_id(signer.DEFAULT_ALG, pub1)
     assert kid == signer.key_id(signer.DEFAULT_ALG, pub1) != signer.key_id(signer.DEFAULT_ALG, pub2)
+
+
+HYBRID = "ed25519+ml-dsa-65"
+
+
+@pytest.mark.parametrize("alg", [a for a in ALGS if "+" in a])
+def test_hybrid_needs_both_parts(alg):
+    s = signer.get_signer(alg)
+    priv, pub = s.generate()
+    sig = s.sign(priv, b"hello")
+    assert s.verify(pub, b"hello", sig)
+    ed_len = 64
+    bad_ed = bytes([sig[0] ^ 1]) + sig[1:]
+    bad_pq = sig[:ed_len] + bytes([sig[ed_len] ^ 1]) + sig[ed_len + 1:]
+    assert not s.verify(pub, b"hello", bad_ed)
+    assert not s.verify(pub, b"hello", bad_pq)
+    # The Ed25519 half alone is not a valid Ed25519 signature on the message (domain separated).
+    ed = signer.get_signer(signer.DEFAULT_ALG)
+    assert not ed.verify(pub[:32], b"hello", sig[:ed_len])
+
+
+@pytest.mark.skipif(HYBRID not in ALGS, reason="install the pq extra")
+def test_hybrid_slip_and_rotation_from_classical():
+    from warden.slips import Scope, issue_slip, new_key, verify_slip
+
+    old_key, old_priv = new_key("alice@example.com", signer.DEFAULT_ALG, 1)
+    new_key_, new_priv = new_key("alice@example.com", HYBRID, 2)
+    scope = Scope(("acme/api",), ("pulls:create",))
+    old = issue_slip("a", old_key, old_priv, scope, 600, 100)
+    new = issue_slip("a", new_key_, new_priv, scope, 600, 100)
+    ring = {old_key.kid: old_key, new_key_.kid: new_key_}
+    assert old.alg == signer.DEFAULT_ALG and new.alg == HYBRID
+    assert verify_slip(old, ring, 200).allowed and verify_slip(new, ring, 200).allowed

@@ -88,6 +88,7 @@ def make_server(
     upstream: str,
     token: Token,
     on_outcome: Callable[[Outcome], None] = log_outcome,
+    agent_api=None,
 ) -> ThreadingHTTPServer:
     """Build (not start) the proxy. `on_outcome` must record every decision; if it
     raises, the request is refused, so nothing is forwarded unrecorded."""
@@ -107,6 +108,7 @@ def make_server(
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "warden-proxy"
+        timeout = 30  # a client that trickles its body cannot hold a thread forever
 
         def log_message(self, fmt, *args):  # decisions are logged by on_outcome instead
             pass
@@ -138,14 +140,28 @@ def make_server(
                 length = -1
             if not 0 <= length <= MAX_BODY_BYTES:
                 return self._refuse(413, {"decision": "deny", "rule": "bad-request", "reason": "missing, bad or too large Content-Length"})
+            slip_token, agent_id = self.headers.get("X-Warden-Slip"), self.headers.get("X-Warden-Agent")
+            token_mode = agent_api is not None and (self.headers.get("Authorization") or "").startswith("Bearer wag_")
+            if token_mode:  # authenticate before reading the body
+                agent_id, why = agent_api.agent_for(self.headers.get("Authorization"))
+                if agent_id is None:
+                    self.close_connection = True
+                    return self._refuse(401, {"decision": "deny", "rule": "agent-auth", "reason": why})
+            elif self.path.startswith("/_warden/"):
+                self.close_connection = True
+                return self._refuse(401, {"decision": "deny", "rule": "agent-auth", "reason": "agent token required"})
             body = self.rfile.read(length)
+            if token_mode:
+                # Agent-token mode: the agent proved who it is; the proxy picks its slip.
+                if self.path.startswith("/_warden/"):
+                    status, obj = agent_api.handle(self.command, self.path, agent_id, body)
+                    return self._send(status, [("Content-Type", "application/json")], json.dumps(obj).encode())
+                slip_token = agent_api.slip_token_for(agent_id)
             with lock_for(self.command, self.path):
-                self._decide_and_forward(body)
+                self._decide_and_forward(body, slip_token, agent_id)
 
-        def _decide_and_forward(self, body: bytes):
-            outcome = enforcer.decide(
-                self.command, self.path, self.headers.get("X-Warden-Slip"), self.headers.get("X-Warden-Agent"), body
-            )
+        def _decide_and_forward(self, body: bytes, slip_token, agent_id):
+            outcome = enforcer.decide(self.command, self.path, slip_token, agent_id, body)
             try:
                 on_outcome(outcome)
             except Exception as e:

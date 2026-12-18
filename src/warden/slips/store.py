@@ -7,8 +7,10 @@ Layout:
   <revocations>               JSON lines, append-only
 """
 
+import fcntl
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 from warden import signer
@@ -53,25 +55,58 @@ def save_slip(slips_dir: Path, slip: Slip) -> Path:
     return path
 
 
-def revoke(path: Path, slip_id: str, by: str, reason: str, now: int) -> None:
+def revoke(path: Path, slip_id: str, by: str, reason: str, now: int, agent_id: str = "") -> None:
+    """Revoke one slip. With agent_id (tripwires), also revoke every slip that agent got at or before `now`."""
     # shortcut: unsigned local file; sign revocations when the proxy runs on another host.
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    entry = {"slip_id": slip_id, "revoked_by": by, "reason": reason, "ts": now}
+    if agent_id:
+        entry["agent_id"] = agent_id
     with path.open("a") as f:
-        f.write(json.dumps({"slip_id": slip_id, "revoked_by": by, "reason": reason, "ts": now}) + "\n")
+        f.write(json.dumps(entry) + "\n")
 
 
-def load_revoked(path: Path) -> set[str]:
-    """Revoked slip IDs. A corrupt file raises (fail closed), never yields a partial set."""
+class Revoked(set):
+    """Revoked slip IDs, plus per-agent cutoffs: slips an agent got at or before a tripwire are revoked."""
+
+    def __init__(self, ids=(), agents=None):
+        super().__init__(ids)
+        self.agents: dict[str, int] = dict(agents or {})
+
+    def covers(self, slip) -> bool:
+        cutoff = self.agents.get(slip.agent_id)
+        return slip.slip_id in self or (cutoff is not None and slip.issued_at <= cutoff)
+
+
+def load_revoked(path: Path) -> Revoked:
+    """Revoked slips. A corrupt file raises (fail closed), never yields a partial set."""
     path = Path(path)
     if not path.exists():
-        return set()
-    ids = set()
+        return Revoked()
+    revoked = Revoked()
     for n, line in enumerate(path.read_text().splitlines(), 1):
         if not line.strip():
             continue
         try:
-            ids.add(json.loads(line)["slip_id"])
+            entry = json.loads(line)
+            revoked.add(entry["slip_id"])
+            if entry.get("agent_id"):
+                agent, ts = entry["agent_id"], int(entry["ts"])
+                revoked.agents[agent] = max(ts, revoked.agents.get(agent, ts))
         except (ValueError, KeyError, TypeError):
             raise ValueError(f"{path}:{n}: corrupt revocation entry") from None
-    return ids
+    return revoked
+
+
+@contextmanager
+def locked(path: Path):
+    """Exclusive inter-process lock on `path` (a lock file), for read-modify-write of shared state."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(path, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)

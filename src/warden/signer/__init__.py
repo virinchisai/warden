@@ -32,6 +32,14 @@ class UnknownAlgorithm(ValueError):
 
 
 _SIGNERS: dict[str, Signer] = {s.alg_id: s for s in (Ed25519Signer(),)}
+
+try:  # hybrid post-quantum signer, available with the optional `pq` extra
+    from .hybrid import HYBRID_SIGNERS
+
+    _SIGNERS.update({s.alg_id: s for s in HYBRID_SIGNERS})
+except ImportError:
+    pass
+
 _DIGESTS = {"sha256": hashlib.sha256}
 
 DEFAULT_ALG = "ed25519"

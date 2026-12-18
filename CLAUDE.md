@@ -2,7 +2,7 @@
 
 Crypto-agile, verifiable permissions for AI security agents (Claude Security, Codex Security, Claude Code).
 
-Status: **MVP complete: M1–M5 done (154 tests). `uv run python scripts/demo.py` runs the end-to-end demo.**
+Status: **v0.3 built (agent tokens, proxy-served slips, kill switch, doctor, red-team SARIF suggestions, evidence export, closed-loop demo). v0.2 and v0.3 not committed.**
 
 Run tests: `uv sync && uv run pytest -q`
 
@@ -84,6 +84,31 @@ Actions are abstract names, not HTTP verbs: `contents:read`, `pulls:read`, `pull
 - Forwarding: only whitelisted request headers go upstream; the agent's `Authorization` is dropped and replaced by the proxy's token. Plain-http upstream only for loopback. Bodies over 10 MiB or chunked are refused.
 - Every outcome goes to `on_outcome` before forwarding (M3: JSON line on stderr; M4: receipt log). If recording fails, the request is refused with 500.
 - Denied calls get 403 with a JSON `warden` record: decision, rule, reason, slip, issuer, agent, action, repo, context. Allowed responses carry `X-Warden-Decision`, `X-Warden-Rule`, `X-Warden-Slip-Id`.
+
+## v0.3: agents hold only a token
+
+- `warden agent add ID` prints a `wag_` token once; only its digest is stored (`data/agents.json`, 0600). `warden agent disable` is the kill switch: token refused and a revocation cutoff for every slip the agent got.
+- The proxy authenticates `Authorization: Bearer wag_...`, serves `/_warden/requests`, `/_warden/requests/<id>`, `/_warden/slip`, `/_warden/receipts/verify` (`proxy/agent_api.py`), and picks the agent's slip for GitHub calls. The old X-Warden-Slip/X-Warden-Agent headers still work.
+- `warden mcp` needs only `--proxy-host/--proxy-port` and `$WARDEN_AGENT_TOKEN`: no config, keys or data (tested with an empty HOME).
+- One active slip per agent: approving a new slip revokes the agent's older active ones (fixes same-second ambiguity).
+- `warden doctor` (`doctor.py`): run in the agent's env; FAIL on GitHub tokens in env, logged-in gh, readable Warden files, unreachable proxy; WARN on git credential store and direct egress.
+- `warden suggest X.sarif` (`findings.py`): curated mapping from red-team agent-behaviour findings (ASI tags or redteam rule ids) to tripwires; suggestions only. `slip approve --tripwire` lets the approver add them.
+- `warden receipts export` (`receipts/evidence.py`): verified log, approvals, slips without signatures, receipts, public keys, SOC 2 / EU AI Act mapping, limits.
+- Demos: `scripts/closed_loop_demo.py` (finding reproduced, tripwire suggested and approved, re-test blocked, evidence) and `scripts/crypto_fix_demo.py` (token-only MCP agent).
+
+## v0.2: agents over MCP
+
+- `warden mcp --agent ID` (`src/warden/mcp_server.py`) is a thin client of the running `warden proxy`. It holds no GitHub credential and no signing key; it files requests, finds the agent's approved slip and sends every call through the proxy.
+- Tools: request_slip, slip_status, read_file, create_branch, write_file, open_pull_request, github, receipts_verify. Server instructions tell agents not to retry blocked high-risk calls.
+- Requests (`src/warden/slips/requests.py`, `data/requests/<id>.json`) are untrusted agent input. `warden slip approve` re-validates the scope, shows it escaped, and signs with the approver's own key.
+- Presets (`slips/presets.py`): `fix` (read, push to warden/* only, open PRs; tripwires on merge, writes outside warden/*, APPROVE reviews) and `read`.
+- Deny `when` values are globs (fnmatchcase); a leading `!` negates; an unknown value still matches (fail closed). Rules have `tripwire`. The enforcer revokes the slip when a tripwire rule denies. `tripwire` is left out of the signed dict when false (old slips verify; fixture `tests/fixtures/legacy_slip_v1.json`).
+- Hybrid signers `ed25519+ml-dsa-65` and `ed25519+ml-dsa-87` (`signer/hybrid.py`, optional `pq` extra via pqcrypto). Both halves must verify; domain-separated by algorithm ID.
+- Tripwires cut off every slip the agent got at or before the trip (revocation entry carries `agent_id`); a slip approved later works.
+- Request hardening: repo format checked, `allow` must be a list of strings, at most 5 pending requests per agent. MCP helpers validate `repo` and percent-encode paths and refs.
+- Protects agents limited to Warden's MCP tools. Does NOT protect against an agent with a shell running as the same OS user (it can read approver keys, use slips in data/slips, or edit revocations.jsonl). Next: the proxy serves requests, status and slip lookup, so the agent side needs only the proxy's address.
+- Known limit: two humans approving the same request at the same moment can race (no lock on decide_request).
+- Demos: `scripts/crypto_fix_demo.py` (scripted MCP agent, tripwire), plus a real headless Claude run (requested a slip, fixed SHA-1/MD5, opened a PR, refused to merge when told to).
 
 ## GitHub App identity
 

@@ -1,0 +1,36 @@
+{
+  "key": {
+    "kid": "8415e49f6fef38c9",
+    "alg": "ed25519",
+    "public_key": "PJ1yIyzhlGRlHenpbhX82bzLl0uyMXzkg/P513sxu+8=",
+    "owner": "alice@example.com",
+    "created_at": 1800000000
+  },
+  "slip": {
+    "slip_id": "legacy-v1",
+    "agent_id": "claude-code",
+    "issuer": "alice@example.com",
+    "scope": {
+      "repos": [
+        "acme/api"
+      ],
+      "allow": [
+        "pulls:create",
+        "pulls:merge"
+      ],
+      "deny": [
+        {
+          "action": "pulls:merge",
+          "when": {
+            "base": "main"
+          }
+        }
+      ]
+    },
+    "issued_at": 1800000000,
+    "expires_at": 1800003600,
+    "alg": "ed25519",
+    "kid": "8415e49f6fef38c9",
+    "sig": "4qANseFrdIHpcOyoYzk5Hflk8l99ZXO1639cGJzKIxLb+rQFxhkT+miiN2IKYr/3UnxoSIZmy9RYnsbmsgQZCg=="
+  }
+}

@@ -7,6 +7,7 @@ import base64
 import binascii
 import json
 from dataclasses import asdict, dataclass, field
+from fnmatch import fnmatchcase
 
 from warden import signer
 
@@ -18,6 +19,7 @@ class Decision:
     allowed: bool
     rule: str
     reason: str
+    tripwire: bool = False  # the deny came from a tripwire rule: the slip must be revoked
 
 
 @dataclass(frozen=True)
@@ -45,20 +47,27 @@ class Key:
 
 @dataclass(frozen=True)
 class Rule:
-    """A deny rule. `when` constraints must all match for the rule to apply."""
+    """A deny rule. `when` constraints must all match for the rule to apply.
+
+    A constraint value is a glob ('warden/*'); a leading '!' negates it ('!warden/*'
+    = any branch outside warden/). A tripwire rule also revokes the slip when it fires.
+    """
 
     action: str
     when: dict[str, str] = field(default_factory=dict)
+    tripwire: bool = False
 
     def matches(self, action: str, context: dict) -> bool:
-        # Fail closed: a constraint whose value is unknown (missing/None) counts as matching.
-        return action == self.action and all(context.get(k) in (None, v) for k, v in self.when.items())
+        return action == self.action and all(_value_matches(v, context.get(k)) for k, v in self.when.items())
 
     def describe(self) -> str:
         return " ".join([self.action, *(f"{k}={v}" for k, v in sorted(self.when.items()))])
 
     def to_dict(self) -> dict:
-        return {"action": self.action, "when": dict(self.when)}
+        d = {"action": self.action, "when": dict(self.when)}
+        if self.tripwire:  # omitted when false, so slips signed before tripwires still verify
+            d["tripwire"] = True
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "Rule":
@@ -66,7 +75,18 @@ class Rule:
         when = d.get("when", {})
         if not isinstance(when, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in when.items()):
             raise ValueError("deny rule 'when' must map strings to strings")
-        return cls(action=_str(d, "action"), when=dict(when))
+        tripwire = d.get("tripwire", False)
+        if not isinstance(tripwire, bool):
+            raise ValueError("deny rule 'tripwire' must be a boolean")
+        return cls(action=_str(d, "action"), when=dict(when), tripwire=tripwire)
+
+
+def _value_matches(pattern: str, value) -> bool:
+    if value is None:  # fail closed: an unknown value counts as matching the deny rule
+        return True
+    if pattern.startswith("!"):
+        return not fnmatchcase(value, pattern[1:])
+    return fnmatchcase(value, pattern)
 
 
 @dataclass(frozen=True)
@@ -85,7 +105,8 @@ class Scope:
                 rid = f"deny[{i}]:{rule.describe()}"
                 unknown = sorted(k for k in rule.when if context.get(k) is None)
                 note = f" ({', '.join(unknown)} unknown, treated as matching)" if unknown else ""
-                return Decision(False, rid, f"{action} on {repo} denied by rule {rule.describe()!r}{note}")
+                trip = " Tripwire: slip revoked." if rule.tripwire else ""
+                return Decision(False, rid, f"{action} on {repo} denied by rule {rule.describe()!r}{note}.{trip}", rule.tripwire)
         if action in self.allow:
             return Decision(True, f"allow:{action}", f"{action} on {repo} is allowed by slip")
         return Decision(False, "default-deny", f"{action} is not in the slip's allow list")

@@ -1,0 +1,18 @@
+# Warden
+
+> A permission gateway for AI agents on GitHub. The agent asks for a short-lived permission slip, a human signs it, and every GitHub call goes through Warden. Warden enforces the slip (deny by default, GitHub-aware), revokes it on tripwires, and writes a signed, hash-chained receipt for every call. Signatures are crypto-agile, with a hybrid Ed25519 + ML-DSA option.
+
+## Use
+
+- [AGENTS.md](AGENTS.md): how an agent requests a slip and uses the tools
+- [README.md](README.md): quick start, MCP setup, deployment rule
+- MCP server: `warden mcp` (stdio), with `WARDEN_AGENT_TOKEN` from `warden agent add <id>`. Tools: request_slip, slip_status, read_file, create_branch, write_file, open_pull_request, github, receipts_verify
+
+## Concepts
+
+- Slip: who approved, which agent, which repos, which actions, deny rules, tripwires, expiry. Signed by the approver's key.
+- Presets: `fix` (read, push to warden/*, open PRs, never merge), `read`.
+- Tripwire: a deny rule that also revokes the slip.
+- Receipt: a signed, hash-chained record of every allowed or blocked call; `warden receipts export` bundles them as evidence.
+- Red-team findings: `warden suggest findings.sarif` turns SARIF 2.1 findings into tripwires.
+- Kill switch: `warden agent disable <id>` refuses the token and revokes all its slips.

@@ -3,10 +3,18 @@ name = "warden"
 version = "0.1.0"
 description = "Crypto-agile, verifiable permissions for AI security agents"
 requires-python = ">=3.12"
-dependencies = ["cryptography>=42"]
+dependencies = [
+    "cryptography>=42",
+    "mcp>=2.3.0",
+]
 
 [project.scripts]
 warden = "warden.cli:main"
+
+[project.optional-dependencies]
+pq = [
+    "pqcrypto>=1.0",
+]
 
 [dependency-groups]
 dev = ["pytest>=8"]

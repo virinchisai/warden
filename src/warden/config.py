@@ -33,6 +33,10 @@ class Config:
         return self.data_dir / "slips"
 
     @property
+    def requests_dir(self) -> Path:
+        return self.data_dir / "requests"
+
+    @property
     def revocations(self) -> Path:
         return self.data_dir / "revocations.jsonl"
 

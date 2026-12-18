@@ -14,7 +14,7 @@ from pathlib import Path
 from warden import config as config_mod
 from warden import proxy, signer
 from warden.receipts import ReceiptLog, read_receipts, verify_log
-from warden.slips import Rule, Scope, Slip, issue_slip, new_key, store, verify_slip
+from warden.slips import PRESETS, agents, requests, Rule, Scope, Slip, build_scope, issue_slip, new_key, store, verify_slip
 
 
 class CliError(Exception):
@@ -33,7 +33,7 @@ def _ts(t: int) -> str:
     return datetime.fromtimestamp(t, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _parse_deny(text: str) -> Rule:
+def _parse_deny(text: str, tripwire: bool = False) -> Rule:
     """'pulls:merge base=main' -> Rule('pulls:merge', {'base': 'main'})."""
     parts = text.split()
     if not parts:
@@ -44,7 +44,7 @@ def _parse_deny(text: str) -> Rule:
         if not (k and sep and v):
             raise CliError(f"bad --deny {text!r}: conditions must be key=value")
         when[k] = v
-    return Rule(parts[0], when)
+    return Rule(parts[0], when, tripwire)
 
 
 def _read_slip(arg: str) -> Slip:
@@ -78,14 +78,21 @@ def cmd_key_list(cfg, args) -> int:
     return 0
 
 
+def _checked(scope: Scope) -> Scope:
+    unknown = sorted({*scope.allow, *(r.action for r in scope.deny)} - set(proxy.ACTIONS))
+    if unknown:
+        raise CliError(f"unknown action(s) {', '.join(unknown)}; known: {', '.join(proxy.ACTIONS)}")
+    if not scope.allow:
+        raise CliError("slip allows nothing: give --preset or --allow")
+    return scope
+
+
 def cmd_slip_issue(cfg, args) -> int:
     key = store.find_signing_key(cfg.keys_dir, args.issuer, cfg.algorithm)
     if key is None:
         raise CliError(f"no signing key for {args.issuer!r} with algorithm {cfg.algorithm!r}; run `warden key new`")
-    scope = Scope(tuple(args.repo), tuple(args.allow), tuple(_parse_deny(d) for d in args.deny))
-    unknown = sorted({*scope.allow, *(r.action for r in scope.deny)} - set(proxy.ACTIONS))
-    if unknown:
-        raise CliError(f"unknown action(s) {', '.join(unknown)}; known: {', '.join(proxy.ACTIONS)}")
+    rules = [*(_parse_deny(d) for d in args.deny), *(_parse_deny(d, tripwire=True) for d in args.tripwire)]
+    scope = _checked(build_scope(args.repo, args.preset, args.allow, rules))
     slip = issue_slip(
         args.agent, key, store.load_private_key(cfg.keys_dir, key.kid), scope,
         args.ttl or cfg.default_ttl_seconds, int(time.time()),
@@ -119,6 +126,57 @@ def cmd_slip_inspect(cfg, args) -> int:
     return 0 if decision.allowed else 1
 
 
+def cmd_slip_requests(cfg, args) -> int:
+    for r in requests.list_requests(cfg.requests_dir, None if args.all else "pending"):
+        print(_safe(f"{r['request_id']}  {r['status']:<8} agent={r['agent_id']} repos={','.join(r['repos'])} "
+                    f"preset={r.get('preset') or '-'} reason={r.get('reason', '')!r}"))
+    return 0
+
+
+def cmd_slip_approve(cfg, args) -> int:
+    """A human signs the agent's request with their own key. The request text is untrusted."""
+    req = requests.load_request(cfg.requests_dir, args.request_id)
+    if req["status"] != "pending":
+        raise CliError(f"request is already {req['status']}")
+    scope = requests.request_scope(req)
+    extra = tuple(_parse_deny(d, tripwire=True) for d in args.tripwire)  # the approver can only narrow
+    scope = _checked(Scope(scope.repos, scope.allow, (*scope.deny, *extra)))
+    ttl = args.ttl or req["ttl_seconds"]
+    rows = [("agent", req["agent_id"]), ("reason", req.get("reason", "")), ("repos", ", ".join(scope.repos)),
+            ("allow", ", ".join(scope.allow)),
+            ("deny", "; ".join(r.describe() + (" [tripwire]" if r.tripwire else "") for r in scope.deny) or "(none)"),
+            ("ttl", f"{ttl}s")]
+    for name, value in rows:  # each value escaped: the request text comes from the agent
+        print(_safe(f"{name:<8} {value}"))
+    if not args.yes and input("Approve and sign this slip? [y/N] ").strip().lower() != "y":
+        print("not approved")
+        return 1
+    key = store.find_signing_key(cfg.keys_dir, args.issuer, cfg.algorithm)
+    if key is None:
+        raise CliError(f"no signing key for {args.issuer!r} with algorithm {cfg.algorithm!r}; run `warden key new`")
+    agent = req["agent_id"]
+    with store.locked(cfg.data_dir / f".approve-{agent}.lock"):  # one approval per agent at a time
+        if requests.load_request(cfg.requests_dir, args.request_id)["status"] != "pending":
+            raise CliError("request was decided meanwhile")
+        if agents.is_disabled(cfg.data_dir, agent):
+            raise CliError(f"agent {agent!r} is disabled (kill switch); run `warden agent enable` first")
+        now = int(time.time())
+        slip = issue_slip(agent, key, store.load_private_key(cfg.keys_dir, key.kid), scope, ttl, now)
+        # One active slip per agent. Revoke the old ones first: a crash leaves none active, never two.
+        for old in requests.active_slips(cfg.data_dir, agent, now):
+            store.revoke(cfg.revocations, old.slip_id, args.issuer, f"superseded by {slip.slip_id}", now)
+        store.save_slip(cfg.slips_dir, slip)
+        requests.decide_request(cfg.requests_dir, args.request_id, "approved", args.issuer, now, slip.slip_id)
+    print(f"approved: slip {slip.slip_id}, expires {_ts(slip.expires_at)}")
+    return 0
+
+
+def cmd_slip_deny(cfg, args) -> int:
+    requests.decide_request(cfg.requests_dir, args.request_id, "denied", args.by, int(time.time()))
+    print(f"denied {args.request_id}")
+    return 0
+
+
 def cmd_slip_revoke(cfg, args) -> int:
     store.revoke(cfg.revocations, args.slip_id, args.by, args.reason, int(time.time()))
     print(f"revoked {args.slip_id}")
@@ -148,8 +206,11 @@ def build_proxy(cfg, token, quiet: bool = False):
             log_outcome(outcome)
 
     enforcer = proxy.Enforcer(cfg.keys_dir, cfg.revocations, pr_base_lookup(cfg.upstream, token))
+    from warden.proxy.agent_api import AgentAPI
+
+    agent_api = AgentAPI(cfg.data_dir, cfg.keys_dir, cfg.receipts_path, cfg.receipt_signer)
     try:
-        server = proxy.make_server(cfg.proxy_host, cfg.proxy_port, enforcer, cfg.upstream, token, record)
+        server = proxy.make_server(cfg.proxy_host, cfg.proxy_port, enforcer, cfg.upstream, token, record, agent_api)
     except Exception:
         log.close()
         raise
@@ -181,6 +242,74 @@ def cmd_proxy(cfg, args) -> int:
     return 0
 
 
+def cmd_mcp(cfg, args) -> int:
+    """Serve the agent tools over stdio. Needs only the proxy address and $WARDEN_AGENT_TOKEN."""
+    from warden.mcp_server import WardenAgentClient, build_server
+
+    token = os.environ.get("WARDEN_AGENT_TOKEN", "")
+    if not token:
+        raise CliError("set WARDEN_AGENT_TOKEN (from `warden agent add <id>` on the Warden host)")
+    client = WardenAgentClient(args.proxy_host or cfg.proxy_host, args.proxy_port or cfg.proxy_port, token)
+    build_server(client).run("stdio")
+    return 0
+
+
+def cmd_doctor(cfg, args) -> int:
+    from warden.doctor import run_checks
+
+    paths = [Path(p) for p in (args.keys_dir or [])] + [Path(p) for p in (args.data_dir or [])]
+    if not paths and not args.no_default_paths:
+        paths = [cfg.keys_dir, cfg.data_dir]
+    results = run_checks(dict(os.environ), paths, (args.proxy_host or cfg.proxy_host, args.proxy_port or cfg.proxy_port),
+                         network=not args.offline)
+    for level, check, detail in results:
+        print(_safe(f"{level:<5} {check}: {detail}"))
+    return 1 if any(level == "FAIL" for level, _, _ in results) else 0
+
+
+def cmd_suggest(cfg, args) -> int:
+    from warden.findings import cli_flags, suggest_from_sarif
+
+    suggestions = suggest_from_sarif(Path(args.sarif))
+    if args.json:
+        print(json.dumps([s.__dict__ for s in suggestions], indent=2))
+        return 0
+    if not suggestions:
+        print("no agent-behaviour findings this mapping recognises; nothing to suggest")
+        return 0
+    for s in suggestions:
+        print(_safe(f"{s.kind:<9} {s.value:<34} {s.why} (from {', '.join(s.findings)})"))
+    flags = cli_flags(suggestions)
+    if flags:
+        print(f"\nAdd when issuing: warden slip issue ... {flags}")
+    return 0
+
+
+def cmd_agent_add(cfg, args) -> int:
+    token = agents.add_agent(cfg.data_dir, args.agent_id, int(time.time()), rotate=args.rotate)
+    print(f"agent {args.agent_id} registered. Its token (shown once; give it only to that agent):", file=sys.stderr)
+    print(token)
+    return 0
+
+
+def cmd_agent_list(cfg, args) -> int:
+    for agent_id, rec in sorted(agents.load_agents(cfg.data_dir).items()):
+        print(_safe(f"{agent_id:<24} {'DISABLED' if rec.get('disabled') else 'enabled':<9} created {_ts(rec['created_at'])}"))
+    return 0
+
+
+def cmd_agent_enable(cfg, args) -> int:
+    agents.enable_agent(cfg.data_dir, args.agent_id)
+    print(f"agent {args.agent_id} enabled; slips revoked by the kill switch stay revoked")
+    return 0
+
+
+def cmd_agent_disable(cfg, args) -> int:
+    agents.disable_agent(cfg.data_dir, cfg.revocations, args.agent_id, args.by, args.reason, int(time.time()))
+    print(f"agent {args.agent_id} disabled: token refused, all its slips revoked")
+    return 0
+
+
 RECEIPT_FILTERS = ("slip_id", "agent_id", "issuer", "decision", "repo", "action")
 
 
@@ -196,6 +325,21 @@ def cmd_receipts_list(cfg, args) -> int:
             print(_safe(f"{r.seq:>5} {_ts(r.ts)} {r.decision.upper():<5} {r.method:<5} {r.action or '-':<15} "
                         f"{r.repo or '-':<20} {r.rule}  slip={r.slip_id or '-'} issuer={r.issuer or '-'} agent={r.agent_id or '-'}"))
     return 0
+
+
+def cmd_receipts_export(cfg, args) -> int:
+    from warden.receipts.evidence import build_bundle
+
+    bundle = build_bundle(cfg.data_dir, cfg.keys_dir, cfg.receipts_path, cfg.receipt_signer, args.slip)
+    text = json.dumps(bundle, indent=2, sort_keys=True)
+    if args.out:
+        Path(args.out).write_text(text + "\n")
+        s = bundle["summary"]
+        print(f"wrote {args.out}: {s['receipts']} receipts ({s['denied']} blocked, {s['tripwires']} tripwires), "
+              f"log verified={bundle['log']['verified']}, head {bundle['log']['head'] or '(empty)'}")
+    else:
+        print(text)
+    return 0 if bundle["log"]["verified"] else 1
 
 
 def cmd_receipts_verify(cfg, args) -> int:
@@ -215,6 +359,40 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("algorithms", help="list signing algorithms").set_defaults(fn=cmd_algorithms)
     sub.add_parser("actions", help="list actions a slip can allow or deny").set_defaults(fn=cmd_actions)
 
+    mc = sub.add_parser("mcp", help="run the MCP server agents use (stdio); needs `warden proxy` and $WARDEN_AGENT_TOKEN")
+    mc.add_argument("--proxy-host")
+    mc.add_argument("--proxy-port", type=int)
+    mc.set_defaults(fn=cmd_mcp)
+
+    sg = sub.add_parser("suggest", help="suggest tripwires from red-team findings (SARIF 2.1)")
+    sg.add_argument("sarif")
+    sg.add_argument("--json", action="store_true")
+    sg.set_defaults(fn=cmd_suggest)
+
+    dc = sub.add_parser("doctor", help="run in the agent's environment: find ways around Warden")
+    dc.add_argument("--keys-dir", action="append", help="Warden keys dir to check (repeatable)")
+    dc.add_argument("--data-dir", action="append", help="Warden data dir to check (repeatable)")
+    dc.add_argument("--no-default-paths", action="store_true", help="don't check the config's keys/data dirs")
+    dc.add_argument("--proxy-host")
+    dc.add_argument("--proxy-port", type=int)
+    dc.add_argument("--offline", action="store_true", help="skip network checks")
+    dc.set_defaults(fn=cmd_doctor)
+
+    ag = sub.add_parser("agent", help="register agents, issue tokens, kill switch").add_subparsers(dest="agent_cmd", required=True)
+    aa = ag.add_parser("add", help="register an agent; prints its token once")
+    aa.add_argument("agent_id")
+    aa.add_argument("--rotate", action="store_true", help="replace an existing agent's token")
+    aa.set_defaults(fn=cmd_agent_add)
+    ag.add_parser("list", help="list agents").set_defaults(fn=cmd_agent_list)
+    ad = ag.add_parser("disable", help="kill switch: refuse the agent's token and revoke all its slips")
+    ad.add_argument("agent_id")
+    ad.add_argument("--by", required=True)
+    ad.add_argument("--reason", default="")
+    ad.set_defaults(fn=cmd_agent_disable)
+    ae = ag.add_parser("enable", help="accept the agent's token again (revoked slips stay revoked)")
+    ae.add_argument("agent_id")
+    ae.set_defaults(fn=cmd_agent_enable)
+
     px = sub.add_parser("proxy", help="run the GitHub API proxy")
     px.add_argument("--host")
     px.add_argument("--port", type=int)
@@ -233,6 +411,8 @@ def build_parser() -> argparse.ArgumentParser:
     si.add_argument("--repo", action="append", required=True, help="owner/name or owner/* (repeatable)")
     si.add_argument("--allow", action="append", default=[], help="allowed action, e.g. pulls:create (repeatable)")
     si.add_argument("--deny", action="append", default=[], help="deny rule, e.g. 'pulls:merge base=main' (repeatable)")
+    si.add_argument("--tripwire", action="append", default=[], help="deny rule that also revokes the slip when hit (repeatable)")
+    si.add_argument("--preset", choices=sorted(PRESETS), help="start from a named scope (fix, read)")
     si.add_argument("--ttl", type=int, help="lifetime in seconds (default from config)")
     si.set_defaults(fn=cmd_slip_issue)
 
@@ -253,6 +433,25 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--json", action="store_true", help="one JSON receipt per line")
     rl.set_defaults(fn=cmd_receipts_list)
     rc.add_parser("verify", help="verify order, hash chain and signatures").set_defaults(fn=cmd_receipts_verify)
+    re_ = rc.add_parser("export", help="evidence bundle (JSON) for auditors and compliance reports")
+    re_.add_argument("--out", help="file to write (default: stdout)")
+    re_.add_argument("--slip", help="only this slip's approvals and receipts")
+    re_.set_defaults(fn=cmd_receipts_export)
+
+    sq = slip.add_parser("requests", help="list slip requests from agents (pending by default)")
+    sq.add_argument("--all", action="store_true")
+    sq.set_defaults(fn=cmd_slip_requests)
+    sa = slip.add_parser("approve", help="review an agent's request and sign it with your key")
+    sa.add_argument("request_id")
+    sa.add_argument("--issuer", required=True, help="you, the approver; must own a key")
+    sa.add_argument("--ttl", type=int, help="override the requested lifetime (seconds)")
+    sa.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+    sa.add_argument("--tripwire", action="append", default=[], help="add a tripwire rule, e.g. from `warden suggest` (repeatable)")
+    sa.set_defaults(fn=cmd_slip_approve)
+    sd = slip.add_parser("deny", help="refuse an agent's request")
+    sd.add_argument("request_id")
+    sd.add_argument("--by", required=True)
+    sd.set_defaults(fn=cmd_slip_deny)
 
     sr = slip.add_parser("revoke", help="revoke a slip by ID")
     sr.add_argument("slip_id")
@@ -267,7 +466,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.fn(config_mod.load(args.config), args)
     except (CliError, ValueError, OSError, RuntimeError) as e:
-        print(f"error: {e}", file=sys.stderr)
+        print(_safe(f"error: {e}"), file=sys.stderr)  # errors can quote agent-supplied text
         return 2
 
 

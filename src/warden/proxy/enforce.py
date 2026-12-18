@@ -80,7 +80,17 @@ class Enforcer:
         if route.action == "pulls:merge" and slip.scope.covers_repo(route.repo):
             context["base"] = self._pr_base(route.repo, route.pr_number)
         decision = slip.scope.check(route.repo, route.action, context)
+        if decision.tripwire:
+            decision = self._trip(slip, decision)
         return Outcome(decision, method, path, agent_id, slip, route.action, route.repo, context)
+
+    def _trip(self, slip: Slip, decision: Decision) -> Decision:
+        """Revoke the slip and every other slip this agent holds: it tried a high-risk action."""
+        try:
+            store.revoke(self.revocations, slip.slip_id, "warden-tripwire", decision.rule, int(self.clock()), slip.agent_id)
+        except OSError as e:  # still denied; say the revocation did not stick
+            return Decision(False, decision.rule, f"{decision.reason} Revocation FAILED: {e}", True)
+        return decision
 
     def _pr_base(self, repo: str, number: int) -> str | None:
         try:

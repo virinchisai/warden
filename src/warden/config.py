@@ -27,6 +27,9 @@ class Config:
     github_app_id: str = ""
     github_installation_id: str = ""
     github_app_key: Path | None = None  # the app's .pem private key
+    tls_cert: Path | None = None  # proxy certificate chain
+    tls_key: Path | None = None  # proxy private key
+    ca_file: Path | None = None  # agent trust bundle for the proxy
 
     @property
     def slips_dir(self) -> Path:
@@ -58,6 +61,14 @@ def load(path: str | None = None) -> Config:
     signing, paths, slips = raw.get("signing", {}), raw.get("paths", {}), raw.get("slips", {})
     proxy, receipts = raw.get("proxy", {}), raw.get("receipts", {})
     app = proxy.get("github_app", {})
+
+    def tls_path(name: str) -> Path | None:
+        if name not in proxy:
+            return None
+        if not isinstance(proxy[name], str) or not proxy[name].strip():
+            raise ValueError(f"proxy.{name} must be a non-empty file path")
+        return Path(proxy[name])
+
     cfg = Config(
         algorithm=signing.get("algorithm", Config.algorithm),
         digest=signing.get("digest", Config.digest),
@@ -72,6 +83,9 @@ def load(path: str | None = None) -> Config:
         github_app_id=str(app.get("app_id", "")),
         github_installation_id=str(app.get("installation_id", "")),
         github_app_key=Path(app["private_key"]) if app.get("private_key") else None,
+        tls_cert=tls_path("tls_cert"),
+        tls_key=tls_path("tls_key"),
+        ca_file=tls_path("ca_file"),
     )
     if cfg.github_app_id and not (cfg.github_installation_id and cfg.github_app_key):
         raise ValueError("[proxy.github_app] needs app_id, installation_id and private_key")

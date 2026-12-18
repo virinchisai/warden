@@ -15,6 +15,7 @@ from warden import config as config_mod
 from warden import proxy, signer
 from warden.receipts import ReceiptLog, read_receipts, verify_log
 from warden.slips import PRESETS, agents, requests, Rule, Scope, Slip, build_scope, issue_slip, new_key, store, verify_slip
+from warden.transport import listener_host
 
 
 class CliError(Exception):
@@ -210,7 +211,8 @@ def build_proxy(cfg, token, quiet: bool = False):
 
     agent_api = AgentAPI(cfg.data_dir, cfg.keys_dir, cfg.receipts_path, cfg.receipt_signer)
     try:
-        server = proxy.make_server(cfg.proxy_host, cfg.proxy_port, enforcer, cfg.upstream, token, record, agent_api)
+        server = proxy.make_server(cfg.proxy_host, cfg.proxy_port, enforcer, cfg.upstream, token, record, agent_api,
+                                   tls_cert=cfg.tls_cert, tls_key=cfg.tls_key)
     except Exception:
         log.close()
         raise
@@ -218,6 +220,10 @@ def build_proxy(cfg, token, quiet: bool = False):
 
 
 def cmd_proxy(cfg, args) -> int:
+    cert, key = args.tls_cert or cfg.tls_cert, args.tls_key or cfg.tls_key
+    host = listener_host(args.host or cfg.proxy_host, cert, key)
+    cfg = dataclasses.replace(cfg, proxy_host=host, proxy_port=args.port if args.port is not None else cfg.proxy_port,
+                              tls_cert=cert, tls_key=key)
     if cfg.github_app_id:
         from warden.proxy.github_app import GitHubAppToken
 
@@ -228,9 +234,10 @@ def cmd_proxy(cfg, args) -> int:
         token = os.environ.get(cfg.token_env)
         if not token:
             print(f"warning: ${cfg.token_env} is not set; forwarding without a GitHub token", file=sys.stderr)
-    cfg = dataclasses.replace(cfg, proxy_host=args.host or cfg.proxy_host, proxy_port=args.port or cfg.proxy_port)
     server, log = build_proxy(cfg, token)
-    print(f"warden proxy on http://{cfg.proxy_host}:{server.server_port} -> {cfg.upstream}; "
+    scheme = "https" if cert else "http"
+    address = f"[{host}]" if ":" in host else host
+    print(f"warden proxy on {scheme}://{address}:{server.server_port} -> {cfg.upstream}; "
           f"receipts -> {cfg.receipts_path}", file=sys.stderr, flush=True)
     try:
         server.serve_forever()
@@ -242,6 +249,10 @@ def cmd_proxy(cfg, args) -> int:
     return 0
 
 
+def _agent_tls(cfg, args):
+    return {"tls": args.tls or cfg.tls_cert is not None, "ca_file": args.ca_file or cfg.ca_file}
+
+
 def cmd_mcp(cfg, args) -> int:
     """Serve the agent tools over stdio. Needs only the proxy address and $WARDEN_AGENT_TOKEN."""
     from warden.mcp_server import WardenAgentClient, build_server
@@ -249,7 +260,8 @@ def cmd_mcp(cfg, args) -> int:
     token = os.environ.get("WARDEN_AGENT_TOKEN", "")
     if not token:
         raise CliError("set WARDEN_AGENT_TOKEN (from `warden agent add <id>` on the Warden host)")
-    client = WardenAgentClient(args.proxy_host or cfg.proxy_host, args.proxy_port or cfg.proxy_port, token)
+    client = WardenAgentClient(args.proxy_host or cfg.proxy_host, args.proxy_port or cfg.proxy_port, token,
+                               **_agent_tls(cfg, args))
     build_server(client).run("stdio")
     return 0
 
@@ -261,7 +273,7 @@ def cmd_doctor(cfg, args) -> int:
     if not paths and not args.no_default_paths:
         paths = [cfg.keys_dir, cfg.data_dir]
     results = run_checks(dict(os.environ), paths, (args.proxy_host or cfg.proxy_host, args.proxy_port or cfg.proxy_port),
-                         network=not args.offline)
+                         network=not args.offline, **_agent_tls(cfg, args))
     for level, check, detail in results:
         print(_safe(f"{level:<5} {check}: {detail}"))
     return 1 if any(level == "FAIL" for level, _, _ in results) else 0
@@ -360,8 +372,6 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("actions", help="list actions a slip can allow or deny").set_defaults(fn=cmd_actions)
 
     mc = sub.add_parser("mcp", help="run the MCP server agents use (stdio); needs `warden proxy` and $WARDEN_AGENT_TOKEN")
-    mc.add_argument("--proxy-host")
-    mc.add_argument("--proxy-port", type=int)
     mc.set_defaults(fn=cmd_mcp)
 
     sg = sub.add_parser("suggest", help="suggest tripwires from red-team findings (SARIF 2.1)")
@@ -373,8 +383,11 @@ def build_parser() -> argparse.ArgumentParser:
     dc.add_argument("--keys-dir", action="append", help="Warden keys dir to check (repeatable)")
     dc.add_argument("--data-dir", action="append", help="Warden data dir to check (repeatable)")
     dc.add_argument("--no-default-paths", action="store_true", help="don't check the config's keys/data dirs")
-    dc.add_argument("--proxy-host")
-    dc.add_argument("--proxy-port", type=int)
+    for client in (mc, dc):
+        client.add_argument("--proxy-host", help="proxy hostname or IP address (HTTPS required off loopback)")
+        client.add_argument("--proxy-port", type=int)
+        client.add_argument("--tls", action="store_true", help="require verified HTTPS even on loopback")
+        client.add_argument("--ca-file", type=Path, help="PEM CA bundle for the proxy (implies --tls)")
     dc.add_argument("--offline", action="store_true", help="skip network checks")
     dc.set_defaults(fn=cmd_doctor)
 
@@ -396,6 +409,8 @@ def build_parser() -> argparse.ArgumentParser:
     px = sub.add_parser("proxy", help="run the GitHub API proxy")
     px.add_argument("--host")
     px.add_argument("--port", type=int)
+    px.add_argument("--tls-cert", type=Path, help="PEM certificate chain (required off loopback)")
+    px.add_argument("--tls-key", type=Path, help="PEM private key matching --tls-cert")
     px.set_defaults(fn=cmd_proxy)
 
     key = sub.add_parser("key", help="manage signing keys").add_subparsers(dest="key_cmd", required=True)

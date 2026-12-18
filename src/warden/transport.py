@@ -17,6 +17,18 @@ def loopback_host(host: str) -> str | None:
     return str(address) if address.is_loopback else None
 
 
+def listener_host(host: str, tls_cert: Path | None, tls_key: Path | None) -> str:
+    """Validate the bind address before the CLI contacts GitHub or the server opens a socket."""
+    if tls_cert is not None or tls_key is not None:
+        if tls_cert is None or tls_key is None:
+            raise ValueError("proxy TLS requires both --tls-cert and --tls-key")
+        return host
+    local = loopback_host(host)
+    if local is None:
+        raise ValueError("non-loopback proxy requires HTTPS: set --tls-cert and --tls-key")
+    return local
+
+
 class ProxyEndpoint:
     """Use the same trust policy for agent calls and the doctor's connection check."""
 

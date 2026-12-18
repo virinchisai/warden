@@ -1,8 +1,12 @@
 """Exercise real TLS handshakes on loopback, without GitHub or persistent credentials."""
 
+import asyncio
 import http.client
+import json
+import os
 import socket
 import ssl
+import sys
 import threading
 from datetime import UTC, datetime, timedelta
 
@@ -11,9 +15,12 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
+from mcp import Client, StdioServerParameters
 
+from warden import config
+from warden.cli import build_proxy, main
+from warden.doctor import TOKEN_VARS
 from warden.mcp_server import WardenAgentClient
-from warden.proxy.agent_api import AgentAPI
 from warden.proxy.server import make_server
 from warden.slips import agents
 from warden.transport import ProxyEndpoint
@@ -54,10 +61,15 @@ def remote(monkeypatch):
 @pytest.fixture
 def https_proxy(tmp_path, tls_files):
     cert, key = tls_files
-    token = agents.add_agent(tmp_path, "agent", 0)
-    api = AgentAPI(tmp_path, tmp_path / "keys", tmp_path / "receipts.jsonl", "warden-proxy")
-    server = make_server("127.0.0.1", 0, None, "https://api.github.com", None, agent_api=api,
-                         tls_cert=cert, tls_key=key)
+    cfg_path = tmp_path / "proxy.toml"
+    cfg_path.write_text(
+        f'[paths]\nkeys_dir = "{tmp_path / "keys"}"\ndata_dir = "{tmp_path / "data"}"\n'
+        f'[proxy]\nport = 0\ntls_cert = "{cert}"\ntls_key = "{key}"\n'
+    )
+    assert main(["--config", str(cfg_path), "key", "new", "--owner", "warden-proxy"]) == 0
+    cfg = config.load(str(cfg_path))
+    token = agents.add_agent(cfg.data_dir, "agent", 0)
+    server, log = build_proxy(cfg, token=None, quiet=True)
     with server:
         thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
@@ -66,6 +78,7 @@ def https_proxy(tmp_path, tls_files):
         finally:
             server.shutdown()
             thread.join()
+            log.close()
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.0.2.1", "warden.test", "localhost.example"])
@@ -99,6 +112,8 @@ def test_remote_verifies_before_sending_token(https_proxy, remote):
     client = WardenAgentClient(remote, port, token, ca_file=cert)
     assert client.slip_status()["status"] == "none"
     assert client.request_slip(["acme/api"], "review")["status"] == "pending"
+    assert client.github("GET", "/repos/acme/api")["rule"] == "no-slip"
+    assert client.receipts_verify()["count"] == 1
 
 
 def test_plaintext_client_cannot_use_tls_listener(https_proxy):
@@ -118,3 +133,59 @@ def test_remote_never_retries_with_http(remote, monkeypatch):
     result = WardenAgentClient(remote, 8787, "secret").github("GET", "/repos/acme/api")
     assert result["decision"] == "error"
     assert attempts == [http.client.HTTPSConnection]
+
+
+def test_cli_rejects_insecure_bind_and_invalid_paths(tmp_path, capsys):
+    cfg = tmp_path / "warden.toml"
+    cfg.write_text("")
+    args = ["--config", str(cfg), "proxy", "--host", "0.0.0.0"]
+    assert main(args) == 2
+    assert "requires HTTPS" in capsys.readouterr().err
+    assert main([*args, "--tls-cert", "missing.pem"]) == 2
+    assert "both" in capsys.readouterr().err
+    cfg.write_text("[proxy]\nca_file = false\n")
+    assert main(["--config", str(cfg), "doctor", "--offline"]) == 2
+    assert "proxy.ca_file" in capsys.readouterr().err
+
+
+def test_doctor_checks_same_certificate_without_token(https_proxy, remote, monkeypatch, tmp_path, capsys):
+    port, _, cert = https_proxy
+    for var in (*TOKEN_VARS, "WARDEN_AGENT_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", "")
+    connect = socket.create_connection
+
+    def local_only(address, *args, **kwargs):
+        if address[0] == "api.github.com":
+            raise OSError("egress blocked")
+        return connect(address, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "create_connection", local_only)
+    cfg = tmp_path / "agent.toml"
+    cfg.write_text(f'[proxy]\nhost = "{remote}"\nport = {port}\nca_file = "{cert}"\n')
+    args = ["--config", str(cfg), "doctor", "--no-default-paths"]
+    assert main(args) == 0
+    assert "proxy TLS: verified warden.test" in capsys.readouterr().out
+    assert main([*args, "--proxy-host", "127.0.0.1"]) == 1
+    assert "FAIL  proxy TLS" in capsys.readouterr().out
+    assert main([*args, "--ca-file", "missing-ca.pem", "--offline"]) == 0
+    assert "proxy TLS" not in capsys.readouterr().out
+
+
+def test_mcp_stdio_with_private_trust_bundle(https_proxy, tmp_path):
+    port, token, cert = https_proxy
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "warden.cli", "mcp", "--proxy-host", "localhost", "--proxy-port", str(port),
+              "--ca-file", str(cert)],
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path), "WARDEN_AGENT_TOKEN": token},
+        cwd=str(tmp_path),
+    )
+
+    async def status():
+        async with Client(params) as client:
+            result = await client.call_tool("slip_status", {})
+            return json.loads(result.content[0].text)
+
+    assert asyncio.run(status())["status"] == "none"

@@ -10,7 +10,10 @@ import shutil
 import socket
 import subprocess
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
+
+from warden.transport import ProxyEndpoint
 
 TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GITHUB_PAT")
 
@@ -33,7 +36,7 @@ def _reachable(host: str, port: int) -> bool:
 
 def run_checks(env: dict, warden_paths: list[Path], proxy: tuple[str, int] | None, network: bool = True,
                run: Callable[[list[str]], str] = _run, reachable: Callable[[str, int], bool] = _reachable,
-               home: Path | None = None) -> list[tuple[str, str, str]]:
+               home: Path | None = None, *, tls: bool = False, ca_file: Path | None = None) -> list[tuple[str, str, str]]:
     out: list[tuple[str, str, str]] = []
     leaked = [v for v in TOKEN_VARS if env.get(v)]
     out.append(("FAIL", "GitHub token in environment", ", ".join(leaked)) if leaked
@@ -61,8 +64,20 @@ def run_checks(env: dict, warden_paths: list[Path], proxy: tuple[str, int] | Non
     out.append(("OK", "agent token", "WARDEN_AGENT_TOKEN set") if env.get("WARDEN_AGENT_TOKEN")
                else ("WARN", "agent token", "WARDEN_AGENT_TOKEN not set"))
     if network and proxy:
-        out.append(("OK", "proxy reachable", f"{proxy[0]}:{proxy[1]}") if reachable(*proxy)
-                   else ("FAIL", "proxy reachable", f"cannot reach {proxy[0]}:{proxy[1]}"))
+        target = f"{proxy[0]}:{proxy[1]}"
+        try:
+            endpoint = ProxyEndpoint(*proxy, tls=tls, ca_file=ca_file)
+            if endpoint.context is not None:
+                # Complete certificate and hostname verification without transmitting an agent token.
+                with closing(endpoint.connection(timeout=3)) as conn:
+                    conn.connect()
+                out.append(("OK", "proxy TLS", f"verified {target}"))
+            elif reachable(endpoint.host, endpoint.port):
+                out.append(("OK", "proxy reachable", f"{target} (loopback HTTP)"))
+            else:
+                out.append(("FAIL", "proxy reachable", f"cannot reach {target}"))
+        except (OSError, ValueError) as e:
+            out.append(("FAIL", "proxy TLS", f"cannot verify {target}: {e}"))
     if network:
         out.append(("WARN", "direct egress to api.github.com", "reachable: with no credential this allows only public reads; "
                     "block egress for full control") if reachable("api.github.com", 443)

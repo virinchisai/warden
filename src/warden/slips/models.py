@@ -1,0 +1,178 @@
+"""Data model: Key, Rule, Scope, Slip, Decision.
+
+Algorithm fields (alg) are opaque IDs; only warden.signer knows what they mean.
+"""
+
+from dataclasses import asdict, dataclass, field
+
+
+@dataclass(frozen=True)
+class Decision:
+    """An explainable enforcement result: which rule decided, and why."""
+
+    allowed: bool
+    rule: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class Key:
+    kid: str
+    alg: str
+    public_key: str  # base64
+    owner: str  # the human (or system) who holds the private key
+    created_at: int
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Key":
+        _require_dict(d, "key")
+        return cls(
+            kid=_str(d, "kid"),
+            alg=_str(d, "alg"),
+            public_key=_str(d, "public_key"),
+            owner=_str(d, "owner"),
+            created_at=_int(d, "created_at"),
+        )
+
+
+@dataclass(frozen=True)
+class Rule:
+    """A deny rule. `when` constraints must all match for the rule to apply."""
+
+    action: str
+    when: dict[str, str] = field(default_factory=dict)
+
+    def matches(self, action: str, context: dict) -> bool:
+        # Fail closed: a constraint whose value is unknown (missing/None) counts as matching.
+        return action == self.action and all(context.get(k) in (None, v) for k, v in self.when.items())
+
+    def describe(self) -> str:
+        return " ".join([self.action, *(f"{k}={v}" for k, v in sorted(self.when.items()))])
+
+    def to_dict(self) -> dict:
+        return {"action": self.action, "when": dict(self.when)}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Rule":
+        _require_dict(d, "deny rule")
+        when = d.get("when", {})
+        if not isinstance(when, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in when.items()):
+            raise ValueError("deny rule 'when' must map strings to strings")
+        return cls(action=_str(d, "action"), when=dict(when))
+
+
+@dataclass(frozen=True)
+class Scope:
+    repos: tuple[str, ...]  # "owner/name" or "owner/*"
+    allow: tuple[str, ...]  # action names, matched exactly
+    deny: tuple[Rule, ...] = ()
+
+    def check(self, repo: str, action: str, context: dict | None = None) -> Decision:
+        """Deny by default. Order: repo scope, then deny rules, then allow list."""
+        context = context or {}
+        if not self._repo_in_scope(repo):
+            return Decision(False, "repo-not-in-scope", f"repo {repo!r} is not in slip scope {list(self.repos)}")
+        for i, rule in enumerate(self.deny):
+            if rule.matches(action, context):
+                rid = f"deny[{i}]:{rule.describe()}"
+                return Decision(False, rid, f"{action} on {repo} denied by rule {rule.describe()!r}")
+        if action in self.allow:
+            return Decision(True, f"allow:{action}", f"{action} on {repo} is allowed by slip")
+        return Decision(False, "default-deny", f"{action} is not in the slip's allow list")
+
+    def _repo_in_scope(self, repo: str) -> bool:
+        owner, _, name = repo.lower().partition("/")
+        if not owner or not name or "/" in name:
+            return False
+        for pattern in self.repos:
+            p_owner, _, p_name = pattern.lower().partition("/")
+            if p_owner == owner and p_name in ("*", name):
+                return True
+        return False
+
+    def to_dict(self) -> dict:
+        return {"repos": list(self.repos), "allow": list(self.allow), "deny": [r.to_dict() for r in self.deny]}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Scope":
+        _require_dict(d, "scope")
+        deny = d.get("deny", [])
+        if not isinstance(deny, list):
+            raise ValueError("scope 'deny' must be a list")
+        return cls(
+            repos=tuple(_str_list(d, "repos")),
+            allow=tuple(_str_list(d, "allow")),
+            deny=tuple(Rule.from_dict(r) for r in deny),
+        )
+
+
+@dataclass(frozen=True)
+class Slip:
+    slip_id: str
+    agent_id: str
+    issuer: str  # approving human; must own the signing key
+    scope: Scope
+    issued_at: int  # unix seconds
+    expires_at: int
+    alg: str = ""
+    kid: str = ""
+    sig: str = ""
+
+    def payload(self) -> dict:
+        """The signed content, without alg/kid/sig (the signer adds those)."""
+        return {
+            "slip_id": self.slip_id,
+            "agent_id": self.agent_id,
+            "issuer": self.issuer,
+            "scope": self.scope.to_dict(),
+            "issued_at": self.issued_at,
+            "expires_at": self.expires_at,
+        }
+
+    def to_dict(self) -> dict:
+        return {**self.payload(), "alg": self.alg, "kid": self.kid, "sig": self.sig}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Slip":
+        """Parse untrusted input. Raises ValueError on any malformed field."""
+        _require_dict(d, "slip")
+        return cls(
+            slip_id=_str(d, "slip_id"),
+            agent_id=_str(d, "agent_id"),
+            issuer=_str(d, "issuer"),
+            scope=Scope.from_dict(d.get("scope")),
+            issued_at=_int(d, "issued_at"),
+            expires_at=_int(d, "expires_at"),
+            alg=_str(d, "alg"),
+            kid=_str(d, "kid"),
+            sig=_str(d, "sig"),
+        )
+
+
+def _require_dict(d, what: str) -> None:
+    if not isinstance(d, dict):
+        raise ValueError(f"{what} must be an object")
+
+
+def _str(d: dict, k: str) -> str:
+    v = d.get(k)
+    if not isinstance(v, str):
+        raise ValueError(f"field {k!r} must be a string")
+    return v
+
+
+def _int(d: dict, k: str) -> int:
+    v = d.get(k)
+    if not isinstance(v, int) or isinstance(v, bool):
+        raise ValueError(f"field {k!r} must be an integer")
+    return v
+
+
+def _str_list(d: dict, k: str) -> list[str]:
+    v = d.get(k)
+    if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+        raise ValueError(f"field {k!r} must be a list of strings")
+    return v

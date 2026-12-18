@@ -1,0 +1,20 @@
+# Secrets and runtime data: never commit
+keys/
+data/
+*.pem
+*.key
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

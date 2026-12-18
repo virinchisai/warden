@@ -54,11 +54,13 @@ class Enforcer:
         *,
         policy: Policy = Policy(),
         receipt_signer: str = "warden-proxy",
+        approval_mode: str = "local",
         approvers: frozenset[str] | None = None,
         lookup_source: Callable[[str], str | None] | None = None,
     ):
         self.policy = policy
         self.receipt_signer = receipt_signer
+        self.approval_mode = approval_mode
         self.approvers = approvers if approvers is not None else frozenset(
             issuer for _, issuer, _ in policy.grants or ())
         self.lookup_source = lookup_source
@@ -115,7 +117,7 @@ class Enforcer:
         except (OSError, ValueError):
             return out(False, "storage-failure", "cannot verify agent or revocation state", slip=slip)
         verdict = verify_slip(slip, keys, int(self.clock()), revoked, receipt_signer=self.receipt_signer,
-                              approvers=self.approvers)
+                              approvers=self.approvers, approval_mode=self.approval_mode)
         if not verdict.allowed:
             return Outcome(verdict, method, path, agent_id, slip)
         if agent_id != slip.agent_id:

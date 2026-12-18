@@ -10,6 +10,7 @@ import re
 import uuid
 from pathlib import Path
 
+from . import store
 from .issue import MAX_TTL_SECONDS
 from .models import Rule
 from .presets import build_scope
@@ -22,7 +23,7 @@ STATUSES = ("pending", "approved", "denied")
 
 
 def _path(requests_dir: Path, request_id: str) -> Path:
-    if not _ID.fullmatch(request_id or ""):
+    if not isinstance(request_id, str) or not _ID.fullmatch(request_id):
         raise ValueError(f"bad request id {request_id!r}")
     return Path(requests_dir) / f"{request_id}.json"
 
@@ -34,30 +35,43 @@ def _write(path: Path, data: dict) -> None:
     os.replace(tmp, path)  # atomic: readers never see a half-written request
 
 
-def create_request(requests_dir: Path, agent_id: str, repos: list[str], preset: str | None, allow: list[str],
-                   deny: list[dict], ttl_seconds: int, reason: str, now: int) -> dict:
-    """Validate shape (not authority) and store a pending request."""
+def validate(agent_id, repos, preset, allow, deny, ttl_seconds):
+    if not isinstance(agent_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", agent_id):
+        raise ValueError("invalid agent ID")
+    if preset is not None and not isinstance(preset, str):
+        raise ValueError("invalid preset")
+    if not isinstance(repos, list) or len(repos) > 100 or not isinstance(allow, list) or len(allow) > 100:
+        raise ValueError("invalid or oversized repos or allow list")
     if not isinstance(repos, list) or not repos or not all(isinstance(r, str) and _REPO.fullmatch(r) for r in repos):
         raise ValueError("repos must be a non-empty list of 'owner/name' (or 'owner/*')")
     if any(r.split("/")[0] in (".", "..") or r.split("/")[1] in (".", "..") for r in repos):
         raise ValueError("repos must not use '.' or '..'")
     if not isinstance(allow, list) or not all(isinstance(a, str) and _ACTION.fullmatch(a) for a in allow):
-        raise ValueError("allow must be a list of action names like 'pulls:create'")
+        raise ValueError(f"allow must be a list of action names like 'pulls:create': {str(allow)[:160]}")
     if not isinstance(deny, list):
         raise ValueError("deny must be a list of rules")
-    pending = [r for r in list_requests(requests_dir, "pending") if r.get("agent_id") == agent_id]
-    if len(pending) >= MAX_PENDING_PER_AGENT:
-        raise ValueError(f"agent already has {len(pending)} pending requests; wait for a human to decide")
-    if not isinstance(ttl_seconds, int) or not 0 < ttl_seconds <= MAX_TTL_SECONDS:
+    if type(ttl_seconds) is not int or not 0 < ttl_seconds <= MAX_TTL_SECONDS:
         raise ValueError(f"ttl_seconds must be 1..{MAX_TTL_SECONDS}")
     rules = [Rule.from_dict(r) for r in deny]
-    build_scope(repos, preset, allow, rules)  # raises on unknown preset
+    return build_scope(repos, preset, allow, rules)
+
+
+def create_request(requests_dir: Path, agent_id: str, repos: list[str], preset: str | None, allow: list[str],
+                   deny: list[dict], ttl_seconds: int, reason: str, now: int) -> dict:
+    validate(agent_id, repos, preset, allow, deny, ttl_seconds)
+    rules = [Rule.from_dict(r) for r in deny]
     req = {
         "request_id": uuid.uuid4().hex, "status": "pending", "agent_id": agent_id,
         "repos": list(repos), "preset": preset, "allow": list(allow), "deny": [r.to_dict() for r in rules],
         "ttl_seconds": ttl_seconds, "reason": str(reason)[:500], "created_at": now,
     }
-    _write(_path(requests_dir, req["request_id"]), req)
+    if len(json.dumps(req)) > 16384:
+        raise ValueError("request exceeds 16 KiB")
+    with store.locked(Path(requests_dir) / ".pending.lock"):
+        pending = [r for r in list_requests(requests_dir, "pending") if r.get("agent_id") == agent_id]
+        if len(pending) >= MAX_PENDING_PER_AGENT:
+            raise ValueError(f"agent already has {len(pending)} pending requests; wait for a human to decide")
+        _write(_path(requests_dir, req["request_id"]), req)
     return req
 
 
@@ -91,7 +105,10 @@ def decide_request(requests_dir: Path, request_id: str, status: str, by: str, no
 
 
 def request_scope(req: dict):
-    return build_scope(req["repos"], req.get("preset"), req.get("allow", []), [Rule.from_dict(r) for r in req.get("deny", [])])
+    if not isinstance(req, dict) or not _ID.fullmatch(str(req.get("request_id", ""))):
+        raise ValueError("invalid approval request")
+    return validate(req.get("agent_id"), req.get("repos"), req.get("preset"),
+                    req.get("allow", []), req.get("deny", []), req.get("ttl_seconds"))
 
 
 def active_slips(data_dir: Path, agent_id: str, now: int) -> list:

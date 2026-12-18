@@ -4,6 +4,7 @@ keys_dir = "/etc/warden/keys"
 data_dir = "/var/lib/warden"
 
 [slips]
+approval_mode = "security-key"
 default_ttl_seconds = 900
 
 [proxy]

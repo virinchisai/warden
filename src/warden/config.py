@@ -36,11 +36,12 @@ class Config:
     ca_file: Path | None = None  # agent trust bundle for the proxy
     policy: Policy = Policy()
     approvers: frozenset[str] = frozenset()
+    approval_mode: str = "local"
+    checkpoint: Path | None = None
 
     def check_approver(self, issuer: str):
         if issuer in ("warden-proxy", self.receipt_signer) or issuer not in self.approvers:
             raise ValueError(f"{issuer!r} is not a trusted slip approver")
-    checkpoint: Path | None = None
 
     @property
     def slips_dir(self) -> Path:
@@ -118,8 +119,11 @@ def load(path: str | None = None) -> Config:
         ca_file=tls_path("ca_file"),
         policy=policy,
         approvers=owners,
+        approval_mode=slips.get("approval_mode", "local"),
         checkpoint=Path(receipts["checkpoint"]) if "checkpoint" in receipts else None,
     )
+    if cfg.approval_mode not in ("local", "ssh", "security-key"):
+        raise ValueError("slips.approval_mode must be local, ssh or security-key")
     if (not isinstance(cfg.branch_source, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", cfg.branch_source)
             or {"", ".", ".."} & set(cfg.branch_source.split("/")) or cfg.branch_source.startswith("warden/")):
         raise ValueError("proxy.branch_source must name a trusted branch outside warden/")

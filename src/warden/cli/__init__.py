@@ -19,6 +19,8 @@ from warden.receipts.checkpoint import anchor_for, publish, verify_bundle
 from warden.slips import PRESETS, agents, requests, Rule, Scope, Slip, build_scope, issue_slip, new_key, store, verify_slip
 from warden.transport import listener_host
 
+from . import approval
+
 
 class CliError(Exception):
     pass
@@ -69,6 +71,8 @@ def cmd_algorithms(cfg, args) -> int:
 
 
 def cmd_key_new(cfg, args) -> int:
+    if cfg.approval_mode != "local" and args.owner != cfg.receipt_signer:
+        raise CliError("enroll the approver's public key for detached approval")
     key, priv = new_key(args.owner, cfg.algorithm, int(time.time()))
     store.save_key(cfg.keys_dir, key, priv)
     print(f"{key.kid}  {key.alg}  {key.owner}")
@@ -91,6 +95,8 @@ def _checked(scope: Scope) -> Scope:
 
 
 def cmd_slip_issue(cfg, args) -> int:
+    if cfg.approval_mode != "local":
+        raise CliError("detached approval required")
     key = store.find_signing_key(cfg.keys_dir, args.issuer, cfg.algorithm)
     if key is None:
         raise CliError(f"no signing key for {args.issuer!r} with algorithm {cfg.algorithm!r}; run `warden key new`")
@@ -111,7 +117,7 @@ def cmd_slip_issue(cfg, args) -> int:
 def cmd_slip_inspect(cfg, args) -> int:
     slip = _read_slip(args.slip)
     decision = verify_slip(slip, store.load_keyring(cfg.keys_dir), int(time.time()), store.load_revoked(cfg.revocations),
-                           receipt_signer=cfg.receipt_signer, approvers=cfg.approvers)
+                           receipt_signer=cfg.receipt_signer, approvers=cfg.approvers, approval_mode=cfg.approval_mode)
     if args.json:
         print(json.dumps({"slip": slip.to_dict(), "decision": asdict(decision)}, indent=2))
     else:
@@ -141,6 +147,8 @@ def cmd_slip_requests(cfg, args) -> int:
 
 def cmd_slip_approve(cfg, args) -> int:
     """A human signs the agent's request with their own key. The request text is untrusted."""
+    if cfg.approval_mode != "local":
+        raise CliError("detached approval required, use slip export-request")
     req = requests.load_request(cfg.requests_dir, args.request_id)
     if req["status"] != "pending":
         raise CliError(f"request is already {req['status']}")
@@ -164,23 +172,23 @@ def cmd_slip_approve(cfg, args) -> int:
         raise CliError(f"no signing key for {args.issuer!r} with algorithm {cfg.algorithm!r}; run `warden key new`")
     agent = req["agent_id"]
     with store.locked(cfg.data_dir / f".approve-{agent}.lock"):  # one approval per agent at a time
-        if requests.load_request(cfg.requests_dir, args.request_id)["status"] != "pending":
+        if req["request_id"] != args.request_id or requests.load_request(cfg.requests_dir, args.request_id) != req:
             raise CliError("request was decided meanwhile")
         if agents.is_disabled(cfg.data_dir, agent):
             raise CliError(f"agent {agent!r} is disabled (kill switch); run `warden agent enable` first")
         now = int(time.time())
         slip = issue_slip(agent, key, store.load_private_key(cfg.keys_dir, key.kid), scope, ttl, now)
         # One active slip per agent. Revoke the old ones first: a crash leaves none active, never two.
-        for old in requests.active_slips(cfg.data_dir, agent, now):
-            store.revoke(cfg.revocations, old.slip_id, args.issuer, f"superseded by {slip.slip_id}", now)
-        store.save_slip(cfg.slips_dir, slip)
-        requests.decide_request(cfg.requests_dir, args.request_id, "approved", args.issuer, now, slip.slip_id)
+        approval.activate(cfg, req, slip, now)
     print(f"approved: slip {slip.slip_id}, expires {_ts(slip.expires_at)}")
     return 0
 
 
 def cmd_slip_deny(cfg, args) -> int:
-    requests.decide_request(cfg.requests_dir, args.request_id, "denied", args.by, int(time.time()))
+    req = requests.load_request(cfg.requests_dir, args.request_id)
+    requests.request_scope(req)
+    with store.locked(cfg.data_dir / f".approve-{req['agent_id']}.lock"):
+        requests.decide_request(cfg.requests_dir, args.request_id, "denied", args.by, int(time.time()))
     print(f"denied {args.request_id}")
     return 0
 
@@ -226,7 +234,7 @@ def build_proxy(cfg, token, quiet: bool = False):
 
     enforcer = proxy.Enforcer(cfg.keys_dir, cfg.revocations, pr_base_lookup(cfg.upstream, token), policy=cfg.policy,
                               receipt_signer=cfg.receipt_signer, approvers=cfg.approvers,
-                              lookup_source=source_lookup(cfg.upstream, token, cfg.branch_source))
+                              approval_mode=cfg.approval_mode, lookup_source=source_lookup(cfg.upstream, token, cfg.branch_source))
     from warden.proxy.agent_api import AgentAPI
 
     agent_api = AgentAPI(cfg.data_dir, cfg.keys_dir, cfg.receipts_path, cfg.receipt_signer, checkpoint=cfg.checkpoint)
@@ -467,6 +475,7 @@ def build_parser() -> argparse.ArgumentParser:
     key.add_parser("list", help="list public keys").set_defaults(fn=cmd_key_list)
 
     slip = sub.add_parser("slip", help="issue, inspect, revoke slips").add_subparsers(dest="slip_cmd", required=True)
+    approval.commands(key, slip)
     si = slip.add_parser("issue", help="sign a slip; prints the token")
     si.add_argument("--issuer", required=True, help="approving human; must own a key")
     si.add_argument("--agent", required=True, help="agent ID the slip is for")

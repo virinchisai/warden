@@ -77,7 +77,7 @@ class Enforcer:
             return out(False, "unknown-route", f"{method} {path} is not a known GitHub API route; denied by default", slip=slip)
 
         context = dict(route.context)
-        if route.pr_number is not None and slip.scope.covers_repo(route.repo):
+        if route.action == "pulls:merge" and slip.scope.covers_repo(route.repo):
             context["base"] = self._pr_base(route.repo, route.pr_number)
         decision = slip.scope.check(route.repo, route.action, context)
         return Outcome(decision, method, path, agent_id, slip, route.action, route.repo, context)

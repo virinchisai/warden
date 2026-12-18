@@ -4,7 +4,7 @@ Short-lived, signed permission slips for AI security agents, enforced by a proxy
 in front of the GitHub API, with a signed, hash-chained audit log. The signing
 algorithm is a config setting, so it can move to post-quantum without code changes.
 
-Status: milestones 1–3 of 5 (data model, signer, CLI, proxy). Receipt log and demo come next.
+Status: milestones 1–4 of 5 (data model, signer, CLI, proxy, receipt log). End-to-end demo comes next.
 
 ## Setup
 
@@ -39,6 +39,7 @@ Config is read from `--config`, then `$WARDEN_CONFIG`, then `config/warden.toml`
 ## Proxy
 
 ```bash
+uv run warden key new --owner warden-proxy   # once: key that signs receipts
 export GITHUB_TOKEN=...        # the proxy's token; agents never see it
 uv run warden proxy            # listens on 127.0.0.1:8787 by default
 uv run warden actions          # actions a slip can allow or deny
@@ -54,8 +55,21 @@ curl -X POST http://127.0.0.1:8787/repos/acme/api/pulls \
 
 Blocked calls return 403 with a JSON `warden` object naming the slip, rule and reason.
 
+## Receipts
+
+Every call through the proxy, allowed or blocked, becomes a signed, hash-chained receipt in `data/receipts.jsonl`.
+
+```bash
+uv run warden receipts list                         # all receipts
+uv run warden receipts list --decision deny --slip <slip_id> --json
+uv run warden receipts verify                       # exit 0 if order, chain and signatures check out
+```
+
+`verify` prints the head hash. Store it somewhere else too: cutting receipts off the end of the log is only detectable against a saved head.
+
 ## Rotating the signing algorithm
 
 1. Set `[signing] algorithm` in the config to the new algorithm ID.
 2. `warden key new --owner <approver>` for each approver.
-3. Issue new slips. Old slips keep verifying with the algorithm recorded on them.
+3. `warden key new --owner warden-proxy` for receipts, then restart the proxy.
+4. Issue new slips. Old slips and receipts keep verifying with the algorithms recorded on them.

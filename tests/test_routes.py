@@ -20,7 +20,8 @@ def m(method, path, body=None):
         ("POST", "/repos/acme/api/pulls", "pulls:create"),
         ("PATCH", "/repos/acme/api/pulls/7", "pulls:update"),
         ("PUT", "/repos/acme/api/pulls/7/merge", "pulls:merge"),
-        ("POST", "/repos/acme/api/pulls/7/reviews", "pulls:comment"),
+        ("POST", "/repos/acme/api/pulls/7/comments", "pulls:comment"),
+        ("POST", "/repos/acme/api/pulls/7/reviews", "pulls:review"),
         ("POST", "/repos/acme/api/issues/7/comments", "issues:write"),
         ("PUT", "/repos/acme/api/contents/README.md", "contents:write"),
         ("POST", "/repos/acme/api/git/refs", "contents:write"),
@@ -62,6 +63,7 @@ def test_unknown_routes_are_none(method, path):
         "/repos/acme/api/contents/a\\b",
         "/repos/../api",
         "/repos/acme/./pulls",
+        "/repos/acme/api/pulls/",
     ],
 )
 def test_traversal_and_encoding_tricks_rejected(path):
@@ -92,3 +94,31 @@ def test_merge_route_carries_pr_number():
 
 def test_actions_list_covers_table():
     assert {"pulls:create", "pulls:merge", "contents:read"} <= set(routes.ACTIONS)
+
+
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        ("PATCH", "/repos/acme/api/git/refs/heads/%6Dain"),  # 'main' encoded: must not dodge branch=main
+        ("PATCH", "/repos/acme/api/git/refs/heads/main/"),
+        ("GET", "/repos/acme/api/branches/%6Dain"),
+        ("PUT", "/repos/acme/api/pull%73/1/merge"),
+    ],
+)
+def test_percent_encoding_outside_contents_rejected(method, path):
+    assert m(method, path) is None
+
+
+def test_percent_encoding_allowed_in_contents_file_path():
+    r = m("PUT", "/repos/acme/api/contents/docs/my%20file.md", {"branch": "main"})
+    assert r.action == "contents:write" and r.context == {"branch": "main"}
+
+
+def test_review_event_is_context_and_unknown_when_missing():
+    assert m("POST", "/repos/acme/api/pulls/7/reviews", {"event": "APPROVE"}).context == {"event": "APPROVE"}
+    assert m("POST", "/repos/acme/api/pulls/7/reviews", {}).context == {"event": None}
+
+
+def test_pr_update_and_merge_carry_pr_number_for_locking():
+    assert m("PATCH", "/repos/acme/api/pulls/7", {"base": "main"}).pr_number == 7
+    assert m("PUT", "/repos/acme/api/pulls/7/merge").pr_number == 7

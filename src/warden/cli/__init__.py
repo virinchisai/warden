@@ -1,6 +1,7 @@
 """`warden` command line: keys and slips (issue, inspect, revoke)."""
 
 import argparse
+import dataclasses
 import json
 import os
 import sys
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from warden import config as config_mod
 from warden import proxy, signer
+from warden.receipts import ReceiptLog, read_receipts, verify_log
 from warden.slips import Rule, Scope, Slip, issue_slip, new_key, store, verify_slip
 
 
@@ -119,23 +121,74 @@ def cmd_actions(cfg, args) -> int:
     return 0
 
 
+def build_proxy(cfg, token: str | None, quiet: bool = False):
+    """Proxy server wired to the receipt log. Every decision is receipted before forwarding."""
+    from warden.proxy.server import log_outcome, pr_base_lookup
+
+    key = store.find_signing_key(cfg.keys_dir, cfg.receipt_signer, cfg.algorithm)
+    if key is None:
+        raise CliError(
+            f"no receipt signing key for {cfg.receipt_signer!r} with algorithm {cfg.algorithm!r}; "
+            f"run `warden key new --owner {cfg.receipt_signer}`"
+        )
+    log = ReceiptLog(cfg.receipts_path, key, store.load_private_key(cfg.keys_dir, key.kid), cfg.digest)
+
+    def record(outcome):
+        log.append(outcome.to_record())
+        if not quiet:
+            log_outcome(outcome)
+
+    enforcer = proxy.Enforcer(cfg.keys_dir, cfg.revocations, pr_base_lookup(cfg.upstream, token))
+    try:
+        server = proxy.make_server(cfg.proxy_host, cfg.proxy_port, enforcer, cfg.upstream, token, record)
+    except Exception:
+        log.close()
+        raise
+    return server, log
+
+
 def cmd_proxy(cfg, args) -> int:
     token = os.environ.get(cfg.token_env)
     if not token:
         print(f"warning: ${cfg.token_env} is not set; forwarding without a GitHub token", file=sys.stderr)
-    from warden.proxy.server import pr_base_lookup
-
-    enforcer = proxy.Enforcer(cfg.keys_dir, cfg.revocations, pr_base_lookup(cfg.upstream, token))
-    host, port = args.host or cfg.proxy_host, args.port or cfg.proxy_port
-    server = proxy.make_server(host, port, enforcer, cfg.upstream, token)
-    print(f"warden proxy on http://{host}:{server.server_port} -> {cfg.upstream}", file=sys.stderr, flush=True)
+    cfg = dataclasses.replace(cfg, proxy_host=args.host or cfg.proxy_host, proxy_port=args.port or cfg.proxy_port)
+    server, log = build_proxy(cfg, token)
+    print(f"warden proxy on http://{cfg.proxy_host}:{server.server_port} -> {cfg.upstream}; "
+          f"receipts -> {cfg.receipts_path}", file=sys.stderr, flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
+        log.close()
     return 0
+
+
+RECEIPT_FILTERS = ("slip_id", "agent_id", "issuer", "decision", "repo", "action")
+
+
+def cmd_receipts_list(cfg, args) -> int:
+    rows = [r for r in read_receipts(cfg.receipts_path)
+            if all(getattr(args, f) in (None, getattr(r, f)) for f in RECEIPT_FILTERS)]
+    if args.limit:
+        rows = rows[-args.limit:]
+    for r in rows:
+        if args.json:
+            print(json.dumps(r.to_dict(), sort_keys=True))
+        else:
+            print(f"{r.seq:>5} {_ts(r.ts)} {r.decision.upper():<5} {r.method:<5} {r.action or '-':<15} "
+                  f"{r.repo or '-':<20} {r.rule}  slip={r.slip_id or '-'} issuer={r.issuer or '-'} agent={r.agent_id or '-'}")
+    return 0
+
+
+def cmd_receipts_verify(cfg, args) -> int:
+    check = verify_log(cfg.receipts_path, store.load_keyring(cfg.keys_dir))
+    if check.ok:
+        print(f"OK: {check.count} receipts verified; head {check.head or '(empty)'}")
+        return 0
+    print(f"FAIL after {check.count} good receipts: {check.error}")
+    return 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -172,6 +225,19 @@ def build_parser() -> argparse.ArgumentParser:
     sx.add_argument("--json", action="store_true")
     sx.set_defaults(fn=cmd_slip_inspect)
 
+    rc = sub.add_parser("receipts", help="query and verify the receipt log").add_subparsers(dest="rc_cmd", required=True)
+    rl = rc.add_parser("list", help="list receipts, oldest first")
+    rl.add_argument("--slip", dest="slip_id")
+    rl.add_argument("--agent", dest="agent_id")
+    rl.add_argument("--issuer")
+    rl.add_argument("--decision", choices=("allow", "deny"))
+    rl.add_argument("--repo")
+    rl.add_argument("--action")
+    rl.add_argument("--limit", type=int, help="only the last N matches")
+    rl.add_argument("--json", action="store_true", help="one JSON receipt per line")
+    rl.set_defaults(fn=cmd_receipts_list)
+    rc.add_parser("verify", help="verify order, hash chain and signatures").set_defaults(fn=cmd_receipts_verify)
+
     sr = slip.add_parser("revoke", help="revoke a slip by ID")
     sr.add_argument("slip_id")
     sr.add_argument("--by", required=True, help="who revokes it")
@@ -184,7 +250,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.fn(config_mod.load(args.config), args)
-    except (CliError, ValueError, OSError) as e:
+    except (CliError, ValueError, OSError, RuntimeError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
 

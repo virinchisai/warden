@@ -18,7 +18,7 @@ class RouteMatch:
     action: str
     repo: str  # "owner/name"
     context: dict = field(default_factory=dict)
-    pr_number: int | None = None
+    pr_number: int | None = None  # set for PR update and merge: the proxy serialises those per PR
 
 
 def _branch(value) -> str | None:
@@ -38,6 +38,10 @@ def _body(ctx_key, body_key):
     return lambda m, body: {ctx_key: _branch(body.get(body_key))}
 
 
+def _field(key):
+    return lambda m, body: {key: body.get(key) if isinstance(body.get(key), str) else None}
+
+
 def _path(ctx_key, group):
     return lambda m, body: {ctx_key: m[group]}
 
@@ -50,9 +54,11 @@ _ROUTES = [
     ("GET", r"/pulls(/\d+(/(files|commits|reviews|comments))?)?", "pulls:read", _none),
     ("GET", r"/issues(/\d+(/comments)?)?", "issues:read", _none),
     ("POST", r"/pulls", "pulls:create", _body("base", "base")),
-    ("PATCH", r"/pulls/\d+", "pulls:update", _body("base", "base")),
+    ("PATCH", r"/pulls/(?P<pr>\d+)", "pulls:update", _body("base", "base")),
     ("PUT", r"/pulls/(?P<pr>\d+)/merge", "pulls:merge", _none),  # base looked up upstream
-    ("POST", r"/pulls/\d+/(reviews|comments)", "pulls:comment", _none),
+    ("POST", r"/pulls/\d+/comments", "pulls:comment", _none),
+    # A review can APPROVE or REQUEST_CHANGES, so it is not a comment. Deny e.g. 'pulls:review event=APPROVE'.
+    ("POST", r"/pulls/\d+/reviews", "pulls:review", _field("event")),
     ("POST", r"/issues", "issues:write", _none),
     ("PATCH", r"/issues/\d+", "issues:write", _none),
     ("POST", r"/issues/\d+/comments", "issues:write", _none),
@@ -73,7 +79,11 @@ def match(method: str, path: str, body: dict) -> RouteMatch | None:
     if not m or m["owner"] in (".", "..") or m["repo"] in (".", ".."):
         return None
     rest = m["rest"] or ""
-    if _UNSAFE.search(rest):
+    if _UNSAFE.search(rest) or rest.endswith("/"):
+        return None
+    # Percent-encoding would let a captured value (e.g. a branch in the path) differ from what
+    # GitHub decodes it to. Only file paths under /contents/ may need it; they never feed scope.
+    if "%" in rest and not rest.startswith("/contents/"):
         return None
     for meth, pattern, action, ctx in _COMPILED:
         rm = pattern.fullmatch(rest) if meth == method else None

@@ -22,6 +22,7 @@ class Config:
     proxy_port: int = 8787
     upstream: str = "https://api.github.com"
     token_env: str = "GITHUB_TOKEN"  # name of the env var holding the proxy's GitHub token
+    receipt_signer: str = "warden-proxy"  # key owner whose key signs receipts
 
     @property
     def slips_dir(self) -> Path:
@@ -30,6 +31,10 @@ class Config:
     @property
     def revocations(self) -> Path:
         return self.data_dir / "revocations.jsonl"
+
+    @property
+    def receipts_path(self) -> Path:
+        return self.data_dir / "receipts.jsonl"
 
 
 def load(path: str | None = None) -> Config:
@@ -43,7 +48,7 @@ def load(path: str | None = None) -> Config:
         return Config()
     raw = tomllib.loads(p.read_text())
     signing, paths, slips = raw.get("signing", {}), raw.get("paths", {}), raw.get("slips", {})
-    proxy = raw.get("proxy", {})
+    proxy, receipts = raw.get("proxy", {}), raw.get("receipts", {})
     cfg = Config(
         algorithm=signing.get("algorithm", Config.algorithm),
         digest=signing.get("digest", Config.digest),
@@ -54,6 +59,7 @@ def load(path: str | None = None) -> Config:
         proxy_port=proxy.get("port", Config.proxy_port),
         upstream=proxy.get("upstream", Config.upstream),
         token_env=proxy.get("token_env", Config.token_env),
+        receipt_signer=receipts.get("signer", Config.receipt_signer),
     )
     # Fail at load time, not at first use.
     signer.get_signer(cfg.algorithm)

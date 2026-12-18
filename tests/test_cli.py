@@ -1,7 +1,5 @@
 """CLI tests: keys, issue, inspect, revoke, and algorithm rotation by config."""
 
-import hashlib
-import hmac
 import json
 import os
 import stat
@@ -11,6 +9,8 @@ import pytest
 from warden import signer
 from warden.cli import main
 from warden.slips import Slip
+
+from fakes import FakeSigner
 
 
 def write_config(tmp_path, algorithm=None, name="warden.toml"):
@@ -142,22 +142,6 @@ def test_missing_explicit_config_fails(capsys, tmp_path):
     assert code != 0 and "nope.toml" in err
 
 
-class FakeSigner:
-    """Test-only stand-in for a second scheme (e.g. post-quantum). Not secure."""
-
-    alg_id = "test-alg"
-
-    def generate(self):
-        k = os.urandom(32)
-        return k, k
-
-    def sign(self, private_key, data):
-        return hmac.new(private_key, data, hashlib.sha256).digest()
-
-    def verify(self, public_key, data, sig):
-        return hmac.compare_digest(self.sign(public_key, data), sig)
-
-
 def test_rotation_by_config_old_and_new_slips_coexist(capsys, tmp_path, monkeypatch):
     monkeypatch.setitem(signer._SIGNERS, FakeSigner.alg_id, FakeSigner())
     old_cfg = write_config(tmp_path)
@@ -174,3 +158,35 @@ def test_rotation_by_config_old_and_new_slips_coexist(capsys, tmp_path, monkeypa
     for token in (old_token, new_token):
         code, out, _ = run(capsys, "--config", new_cfg, "slip", "inspect", token)
         assert code == 0 and "VALID" in out
+
+
+def test_receipts_list_and_verify(capsys, cfg, tmp_path):
+    from warden.receipts import ReceiptLog
+    from warden.slips import store
+
+    code, out, err = run(capsys, "--config", cfg, "key", "new", "--owner", "warden-proxy")
+    assert code == 0, err
+    key = store.find_signing_key(tmp_path / "keys", "warden-proxy", signer.DEFAULT_ALG)
+    log = ReceiptLog(tmp_path / "data" / "receipts.jsonl", key,
+                     store.load_private_key(tmp_path / "keys", key.kid), signer.DEFAULT_DIGEST)
+    base = {"rule": "r", "reason": "why", "issuer": "alice@example.com", "agent_id": "claude-code",
+            "method": "PUT", "path": "/repos/acme/api/pulls/1/merge", "action": "pulls:merge",
+            "repo": "acme/api", "context": {}}
+    log.append({**base, "decision": "allow", "slip_id": "s1"})
+    log.append({**base, "decision": "deny", "slip_id": "s2"})
+    log.close()
+
+    code, out, _ = run(capsys, "--config", cfg, "receipts", "list", "--decision", "deny")
+    assert code == 0 and "s2" in out and "s1" not in out
+
+    code, out, _ = run(capsys, "--config", cfg, "receipts", "list", "--slip", "s1", "--json")
+    rows = [json.loads(x) for x in out.splitlines()]
+    assert len(rows) == 1 and rows[0]["seq"] == 0
+
+    code, out, _ = run(capsys, "--config", cfg, "receipts", "verify")
+    assert code == 0 and "OK" in out and "2 receipts" in out
+
+    path = tmp_path / "data" / "receipts.jsonl"
+    path.write_text(path.read_text().replace('"deny"', '"allow"'))
+    code, out, _ = run(capsys, "--config", cfg, "receipts", "verify")
+    assert code == 1 and "FAIL" in out

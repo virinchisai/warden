@@ -8,10 +8,13 @@ GitHub token. The agent's Authorization header is never forwarded.
 import http.client
 import json
 import sys
+import threading
+from collections import defaultdict
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import SplitResult, urlsplit
 
+from . import routes
 from .enforce import Enforcer, Outcome
 
 MAX_BODY_BYTES = 10 * 1024 * 1024
@@ -62,6 +65,14 @@ def pr_base_lookup(upstream: str, token: str | None) -> Callable[[str, int], str
     return lookup
 
 
+class _NoLock:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
 def log_outcome(outcome: Outcome) -> None:
     print(json.dumps(outcome.to_record()), file=sys.stderr, flush=True)
 
@@ -77,6 +88,18 @@ def make_server(
     """Build (not start) the proxy. `on_outcome` must record every decision; if it
     raises, the request is refused, so nothing is forwarded unrecorded."""
     u = _parse_upstream(upstream)
+    # One lock per PR, held from decision to forward: otherwise an agent could check a merge
+    # against base 'dev', then retarget the PR to 'main' before the merge is sent.
+    # shortcut: in-process only and never pruned; use a shared lock if several proxies run.
+    pr_locks: defaultdict = defaultdict(threading.Lock)
+    pr_locks_guard = threading.Lock()
+
+    def lock_for(method: str, path: str):
+        route = routes.match(method, path, {})
+        if route is None or route.pr_number is None:
+            return _NoLock()
+        with pr_locks_guard:
+            return pr_locks[(route.repo.lower(), route.pr_number)]
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "warden-proxy"
@@ -112,7 +135,10 @@ def make_server(
             if not 0 <= length <= MAX_BODY_BYTES:
                 return self._refuse(413, {"decision": "deny", "rule": "bad-request", "reason": "missing, bad or too large Content-Length"})
             body = self.rfile.read(length)
+            with lock_for(self.command, self.path):
+                self._decide_and_forward(body)
 
+        def _decide_and_forward(self, body: bytes):
             outcome = enforcer.decide(
                 self.command, self.path, self.headers.get("X-Warden-Slip"), self.headers.get("X-Warden-Agent"), body
             )

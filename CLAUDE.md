@@ -2,7 +2,7 @@
 
 Crypto-agile, verifiable permissions for AI security agents (Claude Security, Codex Security, Claude Code).
 
-Status: **M3 done (GitHub API proxy; 126 tests). Awaiting review before M4.**
+Status: **M4 done (signed hash-chained receipt log + CLI; 151 tests). Awaiting review before M5.**
 
 Run tests: `uv sync && uv run pytest -q`
 
@@ -59,7 +59,7 @@ warden/
 - **Scope**: `repos` (exact `owner/name` or `owner/*`), `allow` actions, `deny` rules (action + optional constraint, e.g. `pulls:merge` with `base=main`).
 - **Slip**: `slip_id`, `agent_id`, `issuer` (approving human), `scope`, `issued_at`, `expires_at`, `alg`, `kid`, `sig`. Max lifetime 24 h, clock skew 60 s.
 - **Decision**: `allowed`, `rule`, `reason`. Scope order: repo in scope, then deny rules, then allow list, else default deny. A deny constraint whose value is unknown counts as matching (fail closed).
-- **Receipt**: `seq`, `ts`, `slip_id`, `issuer`, `agent_id`, request (method, path), `action`, `decision`, `rule`, `reason`, `prev_hash`, `hash`, `alg`, `kid`, `sig`.
+- **Receipt**: `seq`, `ts`, `decision`, `rule`, `reason`, `slip_id`, `issuer`, `agent_id`, `method`, `path`, `action`, `repo`, `context`, `prev_hash`, `hash`, `alg`, `kid`, `sig`.
 
 Actions are abstract names, not HTTP verbs: `contents:read`, `pulls:read`, `pulls:create`, `pulls:merge`, `issues:write`, etc. The proxy maps method + path to an action with a fixed route table.
 
@@ -76,12 +76,23 @@ Actions are abstract names, not HTTP verbs: `contents:read`, `pulls:read`, `pull
 - `warden proxy` (config `[proxy]`: host, port, upstream, token_env). Code: `src/warden/proxy/` = `routes.py` (route table), `enforce.py` (decision), `server.py` (HTTP).
 - Agent sends `X-Warden-Slip` (token) and `X-Warden-Agent`. The agent header must equal the slip's `agent_id`; it is a claim, not authentication (agent proof-of-possession is future work).
 - Decision order: slip present, parses, verifies (revocation, key, issuer owns key, signature, lifetime, expiry), agent matches, route known, then scope (repo, deny rules, allow list). Unknown routes (DELETE, /graphql, admin APIs, ...) are denied.
-- Actions: `warden actions` lists them (metadata:read, contents:read/write/objects, pulls:read/create/update/comment/merge, issues:read/write). `slip issue` rejects unknown action names.
+- Actions: `warden actions` lists them (metadata:read, contents:read/write/objects, pulls:read/create/update/comment/review/merge, issues:read/write). `slip issue` rejects unknown action names.
+- `pulls:review` is separate from `pulls:comment` because a review can APPROVE; its context is `event` (deny e.g. `pulls:review event=APPROVE`).
+- PR update and merge are serialised per PR (lock held from decision to forward), so an agent cannot retarget a PR to `main` between the merge check and the merge. In-process only.
 - Context for deny rules: `base` (PR create/update from body; merge from an upstream lookup of the PR), `branch` (contents writes, git refs, merges). Unknown values are None, so deny rules match (fail closed), and the reason says so.
 - Paths with dot segments, `//`, backslashes or encoded `.`/`/`/`\` are rejected, so the matched path is the path GitHub sees.
 - Forwarding: only whitelisted request headers go upstream; the agent's `Authorization` is dropped and replaced by the proxy's token. Plain-http upstream only for loopback. Bodies over 10 MiB or chunked are refused.
 - Every outcome goes to `on_outcome` before forwarding (M3: JSON line on stderr; M4: receipt log). If recording fails, the request is refused with 500.
 - Denied calls get 403 with a JSON `warden` record: decision, rule, reason, slip, issuer, agent, action, repo, context. Allowed responses carry `X-Warden-Decision`, `X-Warden-Rule`, `X-Warden-Slip-Id`.
+
+## Receipts (milestone 4)
+
+- `data/receipts.jsonl`, one JSON receipt per line, written and fsynced by the proxy before it forwards (or refuses) a call. Code: `src/warden/receipts/`.
+- `hash` = digest of the canonical payload (which includes `prev_hash`), tagged with its algorithm (`sha256:...`). Signature by the `warden-proxy` key covers payload + hash + alg + kid. Config: `[signing] digest`, `[receipts] signer`.
+- Verify (`warden receipts verify`): seq order, chain link, hash, key known, key alg matches, signature. Reports the first failure and the head hash. Works across a rotation (each receipt names its own algorithms).
+- Query: `warden receipts list` with `--slip --agent --issuer --decision --repo --action --limit --json`.
+- One writer per log (exclusive file lock); the proxy refuses to start on a corrupt log.
+- Limit: truncating the end leaves a valid shorter chain. Anchor the head hash elsewhere to detect it.
 
 ## Milestones (stop after each for review)
 

@@ -5,7 +5,7 @@
 # verifying with the algorithm recorded on them, so rotating is: change this,
 # run `warden key new`, issue new slips. Available: `warden algorithms`.
 algorithm = "ed25519"
-# Hash used to chain receipts (M4).
+# Hash used to chain NEW receipts. Each receipt records its own hash algorithm.
 digest = "sha256"
 
 [paths]
@@ -20,3 +20,8 @@ host = "127.0.0.1"
 port = 8787
 upstream = "https://api.github.com"   # plain http allowed only for loopback (local stub)
 token_env = "GITHUB_TOKEN"            # env var with the proxy's GitHub token; agents never see it
+
+[receipts]
+# Key owner whose newest key (for [signing] algorithm) signs receipts.
+# Create it once: warden key new --owner warden-proxy
+signer = "warden-proxy"

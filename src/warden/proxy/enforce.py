@@ -125,11 +125,18 @@ class Enforcer:
                                 f"organization policy denies {route.action} on {route.repo} for {slip.issuer!r}")
         return Outcome(decision, method, path, agent_id, slip, route.action, route.repo, context)
 
+    def still_active(self, slip: Slip) -> bool:
+        """Recheck mutable state after a slow lookup, disk sync or App token refresh."""
+        return (not self.halted.is_set()
+                and not agents.is_disabled(self.revocations.parent, slip.agent_id)
+                and not store.load_revoked(self.revocations).covers(slip)
+                and self.clock() < slip.expires_at)
+
     def _trip(self, slip: Slip, decision: Decision) -> Decision:
         """Revoke the slip and every other slip this agent holds: it tried a high-risk action."""
         try:
             store.revoke(self.revocations, slip.slip_id, "warden-tripwire", decision.rule, int(self.clock()), slip.agent_id)
-        except OSError:
+        except (OSError, ValueError):
             self.halted.set()
             return Decision(False, decision.rule, "Tripwire: revocation write failed. Proxy halted.", True)
         return decision

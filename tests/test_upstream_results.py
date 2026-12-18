@@ -6,6 +6,7 @@ from test_mcp import approve, stack  # noqa: F401
 from warden.cli import main
 from warden.receipts import ReceiptLog, read_receipts
 from warden.receipts.evidence import build_bundle
+from warden.slips import store
 
 
 @pytest.mark.parametrize("state,status", [("http-error", 422), ("redirect", 302), ("timeout", 0), ("unknown", 0)])
@@ -52,3 +53,21 @@ def test_failed_result_write_is_not_a_denial_or_a_retry(stack, monkeypatch):  # 
     assert len(gh.calls) == 1
     bundle = build_bundle(cfg.data_dir, cfg.keys_dir, cfg.receipts_path, cfg.receipt_signer)
     assert bundle["summary"]["without_result"] == 1 and bundle["summary"]["upstream"] == {}
+
+
+def test_revocation_during_decision_sync_blocks_forwarding(stack, monkeypatch):  # noqa: F811
+    client, gh, cfg_path, cfg, _ = stack
+    approve(cfg_path, client.request_slip(["acme/api"], "review", preset="read")["request_id"])
+    original = ReceiptLog.append
+
+    def revoke_after_decision(log, record):
+        receipt = original(log, record)
+        if receipt.decision == "allow":
+            store.revoke(cfg.revocations, receipt.slip_id, "alice", "cancel", receipt.ts)
+        return receipt
+
+    monkeypatch.setattr(ReceiptLog, "append", revoke_after_decision)
+    result = client.github("GET", "/repos/acme/api/contents/README.md")
+    assert result["status"] == 403 and not gh.calls
+    decision, outcome = read_receipts(cfg.receipts_path)
+    assert outcome.context == {"state": "not-sent", "decision_hash": decision.hash}

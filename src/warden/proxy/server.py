@@ -172,6 +172,8 @@ def make_server(
                 return self._refuse(503, {"decision": "deny", "rule": "storage-failure", "reason": "proxy halted"})
             try:
                 self._dispatch()
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                self.close_connection = True
             except (OSError, ValueError, KeyError, TypeError):
                 self.close_connection = True
                 return self._refuse(503, {"decision": "deny", "rule": "storage-failure",
@@ -218,11 +220,11 @@ def make_server(
                 return self._refuse(403, outcome.to_record(), outcome)
             headers = {k: self.headers[k] for k in FORWARD_REQUEST_HEADERS if self.headers.get(k)}
             state, status, request_id = "not-sent", 0, ""
-            error = ""
+            error, error_status = "", 502
             try:
                 headers.update(_auth(token))
-                if enforcer.halted.is_set():
-                    error = "proxy halted before forwarding"
+                if not enforcer.still_active(outcome.slip):
+                    error, error_status = "permission no longer active before forwarding", 403
                 else:
                     state = "unknown"
                     status, resp_headers, resp_body = _request(u, self.command, self.path, headers, body or None)
@@ -240,11 +242,12 @@ def make_server(
             except Exception:
                 enforcer.halted.set()
                 error = "could not record the upstream result. Proxy halted. Check GitHub before retrying"
+                error_status = 503
             if error:
                 # The decision was allowed. A transport failure does not establish whether a write landed.
                 record = {"decision": "error", "rule": "upstream-result", "reason": error}
                 payload = json.dumps({"message": error, "warden": record}).encode()
-                return self._send(502, [("Content-Type", "application/json")], payload, outcome)
+                return self._send(error_status, [("Content-Type", "application/json")], payload, outcome)
             self._send(status, resp_headers, resp_body, outcome)
 
         do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _handle

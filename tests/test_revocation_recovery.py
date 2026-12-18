@@ -81,6 +81,8 @@ def test_partial_kill_switch_disables_even_direct_slips(state, monkeypatch):
 def test_concurrent_revoke_and_missing_log(state):
     start, sign, path = state
     proxy = start()
+    # A different writer may have opened the lock before it acquired the flock.
+    path.with_suffix(".lock").touch()
     with ThreadPoolExecutor(4) as pool:
         list(pool.map(lambda i: store.revoke(path, str(i), "alice", "", 100), range(20)))
     assert len(store.load_revoked(path)) == 20
@@ -88,3 +90,13 @@ def test_concurrent_revoke_and_missing_log(state):
     assert read(proxy, sign()).rule == "storage-failure"
     with pytest.raises(ValueError, match="missing"):
         start()
+    with pytest.raises(ValueError, match="missing"):
+        store.revoke(path, "another", "alice", "", 111)
+
+
+@pytest.mark.parametrize("contents", ["", '{"slip_id":null}', '{"slip_id":"s","agent_id":"bot","ts":true}'])
+def test_invalid_revocation_state_is_not_an_empty_set(state, contents):
+    start, sign, path = state
+    proxy = start()
+    path.write_text(contents)
+    assert read(proxy, sign()).rule == "storage-failure"

@@ -118,6 +118,22 @@ def test_from_dict_rejects_malformed_input(slip, mutate):
         Slip.from_dict(d)
 
 
+def test_revoked_slip_rejected(slip, alice):
+    d = verify_slip(slip, keyring(alice[0]), NOW, revoked={slip.slip_id})
+    assert not d.allowed and "revoked" in d.reason
+    assert verify_slip(slip, keyring(alice[0]), NOW, revoked={"other"}).allowed
+
+
+def test_token_roundtrip(slip):
+    assert Slip.from_token(slip.to_token()) == slip
+
+
+@pytest.mark.parametrize("token", ["", "!!!", "e30", "bnVsbA"])  # "e30" = {}, "bnVsbA" = null
+def test_bad_token_raises_value_error(token):
+    with pytest.raises(ValueError):
+        Slip.from_token(token)
+
+
 def test_ttl_must_be_short_and_positive(alice):
     key, priv = alice
     for ttl in (0, -1, MAX_TTL_SECONDS + 1):

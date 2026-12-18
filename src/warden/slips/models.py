@@ -3,7 +3,12 @@
 Algorithm fields (alg) are opaque IDs; only warden.signer knows what they mean.
 """
 
+import base64
+import binascii
+import json
 from dataclasses import asdict, dataclass, field
+
+from warden import signer
 
 
 @dataclass(frozen=True)
@@ -150,6 +155,19 @@ class Slip:
             kid=_str(d, "kid"),
             sig=_str(d, "sig"),
         )
+
+    def to_token(self) -> str:
+        """Compact form for the X-Warden-Slip header: unpadded base64url of canonical JSON."""
+        return base64.urlsafe_b64encode(signer.canonical(self.to_dict())).decode().rstrip("=")
+
+    @classmethod
+    def from_token(cls, token: str) -> "Slip":
+        """Parse an untrusted token. Raises ValueError on anything malformed."""
+        try:
+            data = json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))
+        except (binascii.Error, ValueError) as e:
+            raise ValueError(f"malformed slip token: {e}") from None
+        return cls.from_dict(data)
 
 
 def _require_dict(d, what: str) -> None:

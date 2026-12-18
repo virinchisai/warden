@@ -1,0 +1,16 @@
+# Copy to config/warden.toml and edit. Paths are relative to the working directory.
+
+[signing]
+# Algorithm ID for NEW keys and signatures. Existing slips and receipts keep
+# verifying with the algorithm recorded on them, so rotating is: change this,
+# run `warden key new`, issue new slips. Available: `warden algorithms`.
+algorithm = "ed25519"
+# Hash used to chain receipts (M4).
+digest = "sha256"
+
+[paths]
+keys_dir = "keys"
+data_dir = "data"
+
+[slips]
+default_ttl_seconds = 3600   # max 86400

@@ -2,7 +2,7 @@
 
 Crypto-agile, verifiable permissions for AI security agents (Claude Security, Codex Security, Claude Code).
 
-Status: **M1 done (data model, Signer interface, Ed25519, 46 tests). Awaiting review before M2.**
+Status: **M2 done (CLI: keys, issue, inspect, revoke; config; 68 tests). Awaiting review before M3.**
 
 Run tests: `uv sync && uv run pytest -q`
 
@@ -62,6 +62,14 @@ warden/
 - **Receipt**: `seq`, `ts`, `slip_id`, `issuer`, `agent_id`, request (method, path), `action`, `decision`, `rule`, `reason`, `prev_hash`, `hash`, `alg`, `kid`, `sig`.
 
 Actions are abstract names, not HTTP verbs: `contents:read`, `pulls:read`, `pulls:create`, `pulls:merge`, `issues:write`, etc. The proxy maps method + path to an action with a fixed route table.
+
+## CLI and storage (milestone 2)
+
+- `warden algorithms | key new/list | slip issue/inspect/revoke`. See README.
+- Config: `--config`, else `$WARDEN_CONFIG`, else `config/warden.toml`, else defaults. Unknown algorithm fails at load.
+- Keys: `keys/<kid>.pub.json` + `keys/<kid>.key` (base64, mode 0600). Issuing uses the issuer's newest key for the configured algorithm, so rotation = change config + `key new`.
+- Slips: saved to `data/slips/<id>.json`; token = unpadded base64url of canonical JSON (for `X-Warden-Slip`).
+- Revocations: `data/revocations.jsonl`, append-only, unsigned (MVP). A corrupt file fails closed.
 
 ## Proxy behaviour (milestone 3)
 

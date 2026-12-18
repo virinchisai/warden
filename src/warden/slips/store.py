@@ -1,0 +1,76 @@
+"""File storage for keys, issued slips and the revocation list.
+
+Layout:
+  <keys_dir>/<kid>.pub.json   public Key record
+  <keys_dir>/<kid>.key        base64 private key, mode 0600
+  <slips_dir>/<slip_id>.json  issued slip
+  <revocations>               JSON lines, append-only
+"""
+
+import json
+import os
+from pathlib import Path
+
+from warden import signer
+
+from .models import Key, Slip
+
+
+def _write_private(path: Path, text: str) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+
+
+def save_key(keys_dir: Path, key: Key, private_key: bytes) -> None:
+    keys_dir = Path(keys_dir)
+    keys_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _write_private(keys_dir / f"{key.kid}.key", signer.b64e(private_key))
+    (keys_dir / f"{key.kid}.pub.json").write_text(json.dumps(key.to_dict(), indent=2) + "\n")
+
+
+def load_keyring(keys_dir: Path) -> dict[str, Key]:
+    keys = (Key.from_dict(json.loads(p.read_text())) for p in sorted(Path(keys_dir).glob("*.pub.json")))
+    return {k.kid: k for k in keys}
+
+
+def load_private_key(keys_dir: Path, kid: str) -> bytes:
+    return signer.b64d((Path(keys_dir) / f"{kid}.key").read_text().strip())
+
+
+def find_signing_key(keys_dir: Path, owner: str, alg: str) -> Key | None:
+    """Newest key of `owner` for `alg`: after rotation, new slips use the new scheme."""
+    mine = [k for k in load_keyring(keys_dir).values() if k.owner == owner and k.alg == alg]
+    return max(mine, key=lambda k: k.created_at, default=None)
+
+
+def save_slip(slips_dir: Path, slip: Slip) -> Path:
+    slips_dir = Path(slips_dir)
+    slips_dir.mkdir(parents=True, exist_ok=True)
+    path = slips_dir / f"{slip.slip_id}.json"
+    path.write_text(json.dumps(slip.to_dict(), indent=2) + "\n")
+    return path
+
+
+def revoke(path: Path, slip_id: str, by: str, reason: str, now: int) -> None:
+    # shortcut: unsigned local file; sign revocations when the proxy runs on another host.
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as f:
+        f.write(json.dumps({"slip_id": slip_id, "revoked_by": by, "reason": reason, "ts": now}) + "\n")
+
+
+def load_revoked(path: Path) -> set[str]:
+    """Revoked slip IDs. A corrupt file raises (fail closed), never yields a partial set."""
+    path = Path(path)
+    if not path.exists():
+        return set()
+    ids = set()
+    for n, line in enumerate(path.read_text().splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            ids.add(json.loads(line)["slip_id"])
+        except (ValueError, KeyError, TypeError):
+            raise ValueError(f"{path}:{n}: corrupt revocation entry") from None
+    return ids

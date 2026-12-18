@@ -1,0 +1,54 @@
+"""Config loading. The signing algorithm is a setting, not code."""
+
+import os
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+from warden import signer
+from warden.slips import MAX_TTL_SECONDS
+
+DEFAULT_PATH = "config/warden.toml"
+
+
+@dataclass(frozen=True)
+class Config:
+    algorithm: str = signer.DEFAULT_ALG  # for NEW keys and signatures only
+    digest: str = signer.DEFAULT_DIGEST
+    keys_dir: Path = Path("keys")  # relative paths resolve against the working directory
+    data_dir: Path = Path("data")
+    default_ttl_seconds: int = 3600
+
+    @property
+    def slips_dir(self) -> Path:
+        return self.data_dir / "slips"
+
+    @property
+    def revocations(self) -> Path:
+        return self.data_dir / "revocations.jsonl"
+
+
+def load(path: str | None = None) -> Config:
+    """Load from `path`, else $WARDEN_CONFIG, else config/warden.toml, else defaults.
+    A path that was named explicitly must exist."""
+    explicit = path or os.environ.get("WARDEN_CONFIG")
+    p = Path(explicit or DEFAULT_PATH)
+    if not p.exists():
+        if explicit:
+            raise ValueError(f"config file not found: {p}")
+        return Config()
+    raw = tomllib.loads(p.read_text())
+    signing, paths, slips = raw.get("signing", {}), raw.get("paths", {}), raw.get("slips", {})
+    cfg = Config(
+        algorithm=signing.get("algorithm", Config.algorithm),
+        digest=signing.get("digest", Config.digest),
+        keys_dir=Path(paths.get("keys_dir", Config.keys_dir)),
+        data_dir=Path(paths.get("data_dir", Config.data_dir)),
+        default_ttl_seconds=slips.get("default_ttl_seconds", Config.default_ttl_seconds),
+    )
+    # Fail at load time, not at first use.
+    signer.get_signer(cfg.algorithm)
+    signer.digest(b"", cfg.digest)
+    if not isinstance(cfg.default_ttl_seconds, int) or not 0 < cfg.default_ttl_seconds <= MAX_TTL_SECONDS:
+        raise ValueError(f"slips.default_ttl_seconds must be 1..{MAX_TTL_SECONDS}")
+    return cfg

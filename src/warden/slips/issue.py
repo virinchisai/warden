@@ -29,13 +29,15 @@ def issue_slip(
     return dataclasses.replace(slip, alg=signed["alg"], kid=signed["kid"], sig=signed["sig"])
 
 
-def verify_slip(slip: Slip, keyring: dict[str, Key], now: int) -> Decision:
-    """Check signature, key ownership and validity window. Scope is checked separately."""
+def verify_slip(slip: Slip, keyring: dict[str, Key], now: int, revoked: set[str] | frozenset[str] = frozenset()) -> Decision:
+    """Check revocation, signature, key ownership and validity window. Scope is checked separately."""
     rule = f"slip:{slip.slip_id}"
 
     def deny(reason: str) -> Decision:
         return Decision(False, rule, reason)
 
+    if slip.slip_id in revoked:
+        return deny("slip has been revoked")
     key = keyring.get(slip.kid)
     if key is None:
         return deny(f"unknown key {slip.kid!r}")

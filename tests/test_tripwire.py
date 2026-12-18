@@ -7,7 +7,7 @@ import pytest
 
 from warden import signer
 from warden.proxy import Enforcer
-from warden.slips import PRESETS, Key, Rule, Scope, Slip, build_scope, issue_slip, new_key, store, verify_slip
+from warden.slips import PRESETS, Key, Rule, Slip, build_scope, issue_slip, new_key, store, verify_slip
 
 NOW = 1_800_000_000
 FIX = build_scope(["acme/api"], "fix")

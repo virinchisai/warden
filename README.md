@@ -294,3 +294,9 @@ No. Only the Warden proxy holds it. The agent holds a Warden token, which is use
 Agent calls fail. Warden never forwards a call it hasn't checked and recorded.
 
 </details>
+
+---
+
+## 📄 License
+
+[MIT](LICENSE) © 2026 Virinchi Sai. You keep the copyright. Others may use, change and share Warden, including commercially, as long as they keep the copyright notice.

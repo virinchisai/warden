@@ -9,7 +9,7 @@ _SEAL = ("hash", "alg", "kid", "sig")
 class Receipt:
     seq: int  # 0-based position in the log
     ts: int  # unix seconds
-    decision: str  # "allow" | "deny"
+    decision: str  # "allow" | "deny" | "result" (linked to an allow by context.decision_hash)
     rule: str  # Decision.rule that decided
     reason: str
     slip_id: str  # "" when no valid slip was presented

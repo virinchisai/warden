@@ -1,7 +1,5 @@
 """warden doctor finds ways around Warden in an agent's environment."""
 
-from pathlib import Path
-
 from warden.doctor import run_checks
 
 

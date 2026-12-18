@@ -4,6 +4,7 @@ import argparse
 import dataclasses
 import json
 import os
+import signal
 import sys
 import time
 import unicodedata
@@ -14,7 +15,9 @@ from pathlib import Path
 from warden import config as config_mod
 from warden import proxy, signer
 from warden.receipts import ReceiptLog, read_receipts, verify_log
+from warden.receipts.checkpoint import anchor_for, publish, verify_bundle
 from warden.slips import PRESETS, agents, requests, Rule, Scope, Slip, build_scope, issue_slip, new_key, store, verify_slip
+from warden.transport import listener_host
 
 
 class CliError(Exception):
@@ -93,6 +96,7 @@ def cmd_slip_issue(cfg, args) -> int:
         raise CliError(f"no signing key for {args.issuer!r} with algorithm {cfg.algorithm!r}; run `warden key new`")
     rules = [*(_parse_deny(d) for d in args.deny), *(_parse_deny(d, tripwire=True) for d in args.tripwire)]
     scope = _checked(build_scope(args.repo, args.preset, args.allow, rules))
+    cfg.policy.check_scope(scope, args.issuer)
     slip = issue_slip(
         args.agent, key, store.load_private_key(cfg.keys_dir, key.kid), scope,
         args.ttl or cfg.default_ttl_seconds, int(time.time()),
@@ -141,6 +145,7 @@ def cmd_slip_approve(cfg, args) -> int:
     scope = requests.request_scope(req)
     extra = tuple(_parse_deny(d, tripwire=True) for d in args.tripwire)  # the approver can only narrow
     scope = _checked(Scope(scope.repos, scope.allow, (*scope.deny, *extra)))
+    cfg.policy.check_scope(scope, args.issuer)
     ttl = args.ttl or req["ttl_seconds"]
     rows = [("agent", req["agent_id"]), ("reason", req.get("reason", "")), ("repos", ", ".join(scope.repos)),
             ("allow", ", ".join(scope.allow)),
@@ -201,16 +206,36 @@ def build_proxy(cfg, token, quiet: bool = False):
     log = ReceiptLog(cfg.receipts_path, key, store.load_private_key(cfg.keys_dir, key.kid), cfg.digest)
 
     def record(outcome):
-        log.append(outcome.to_record())
+        receipt = log.append(outcome.to_record())
         if not quiet:
             log_outcome(outcome)
 
-    enforcer = proxy.Enforcer(cfg.keys_dir, cfg.revocations, pr_base_lookup(cfg.upstream, token))
+        def finish(state, status, request_id):
+            context = {"decision_hash": receipt.hash, "state": state}
+            if status:
+                context["http_status"] = status
+            if request_id:
+                context["github_request_id"] = request_id
+            log.append({**outcome.to_record(), "decision": "result", "rule": "github-result",
+                        "reason": f"GitHub {state}" + (f" (HTTP {status})" if status else ""), "context": context})
+
+        return finish if outcome.decision.allowed else None
+
+    enforcer = proxy.Enforcer(cfg.keys_dir, cfg.revocations, pr_base_lookup(cfg.upstream, token), policy=cfg.policy)
     from warden.proxy.agent_api import AgentAPI
 
-    agent_api = AgentAPI(cfg.data_dir, cfg.keys_dir, cfg.receipts_path, cfg.receipt_signer)
+    agent_api = AgentAPI(cfg.data_dir, cfg.keys_dir, cfg.receipts_path, cfg.receipt_signer, checkpoint=cfg.checkpoint)
     try:
-        server = proxy.make_server(cfg.proxy_host, cfg.proxy_port, enforcer, cfg.upstream, token, record, agent_api)
+        check = _verify_receipts(cfg)
+        if not check.ok:
+            raise CliError(f"cannot resume receipt log: {check.error}")
+        server = proxy.make_server(cfg.proxy_host, cfg.proxy_port, enforcer, cfg.upstream, token, record, agent_api,
+                                   tls_cert=cfg.tls_cert, tls_key=cfg.tls_key)
+        try:
+            enforcer.start()
+        except Exception:
+            server.server_close()
+            raise
     except Exception:
         log.close()
         raise
@@ -218,6 +243,10 @@ def build_proxy(cfg, token, quiet: bool = False):
 
 
 def cmd_proxy(cfg, args) -> int:
+    cert, key = args.tls_cert or cfg.tls_cert, args.tls_key or cfg.tls_key
+    host = listener_host(args.host or cfg.proxy_host, cert, key)
+    cfg = dataclasses.replace(cfg, proxy_host=host, proxy_port=args.port if args.port is not None else cfg.proxy_port,
+                              tls_cert=cert, tls_key=key)
     if cfg.github_app_id:
         from warden.proxy.github_app import GitHubAppToken
 
@@ -228,18 +257,30 @@ def cmd_proxy(cfg, args) -> int:
         token = os.environ.get(cfg.token_env)
         if not token:
             print(f"warning: ${cfg.token_env} is not set; forwarding without a GitHub token", file=sys.stderr)
-    cfg = dataclasses.replace(cfg, proxy_host=args.host or cfg.proxy_host, proxy_port=args.port or cfg.proxy_port)
     server, log = build_proxy(cfg, token)
-    print(f"warden proxy on http://{cfg.proxy_host}:{server.server_port} -> {cfg.upstream}; "
+    scheme = "https" if cert else "http"
+    address = f"[{host}]" if ":" in host else host
+    print(f"warden proxy on {scheme}://{address}:{server.server_port} -> {cfg.upstream}; "
           f"receipts -> {cfg.receipts_path}", file=sys.stderr, flush=True)
+    def terminate(*_):
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGTERM, terminate)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
-        log.close()
+        signal.signal(signal.SIGTERM, previous)
+        try:
+            server.server_close()
+        finally:
+            log.close()
     return 0
+
+
+def _agent_tls(cfg, args):
+    return {"tls": args.tls or cfg.tls_cert is not None, "ca_file": args.ca_file or cfg.ca_file}
 
 
 def cmd_mcp(cfg, args) -> int:
@@ -249,7 +290,8 @@ def cmd_mcp(cfg, args) -> int:
     token = os.environ.get("WARDEN_AGENT_TOKEN", "")
     if not token:
         raise CliError("set WARDEN_AGENT_TOKEN (from `warden agent add <id>` on the Warden host)")
-    client = WardenAgentClient(args.proxy_host or cfg.proxy_host, args.proxy_port or cfg.proxy_port, token)
+    client = WardenAgentClient(args.proxy_host or cfg.proxy_host, args.proxy_port or cfg.proxy_port, token,
+                               **_agent_tls(cfg, args))
     build_server(client).run("stdio")
     return 0
 
@@ -261,7 +303,7 @@ def cmd_doctor(cfg, args) -> int:
     if not paths and not args.no_default_paths:
         paths = [cfg.keys_dir, cfg.data_dir]
     results = run_checks(dict(os.environ), paths, (args.proxy_host or cfg.proxy_host, args.proxy_port or cfg.proxy_port),
-                         network=not args.offline)
+                         network=not args.offline, **_agent_tls(cfg, args))
     for level, check, detail in results:
         print(_safe(f"{level:<5} {check}: {detail}"))
     return 1 if any(level == "FAIL" for level, _, _ in results) else 0
@@ -322,28 +364,41 @@ def cmd_receipts_list(cfg, args) -> int:
         if args.json:
             print(json.dumps(r.to_dict(), sort_keys=True))
         else:
+            detail = f" {r.reason} for={r.context.get('decision_hash', '-')}" if r.decision == "result" else ""
             print(_safe(f"{r.seq:>5} {_ts(r.ts)} {r.decision.upper():<5} {r.method:<5} {r.action or '-':<15} "
-                        f"{r.repo or '-':<20} {r.rule}  slip={r.slip_id or '-'} issuer={r.issuer or '-'} agent={r.agent_id or '-'}"))
+                        f"{r.repo or '-':<20} {r.rule}  slip={r.slip_id or '-'} issuer={r.issuer or '-'} agent={r.agent_id or '-'}{detail}"))
     return 0
 
 
 def cmd_receipts_export(cfg, args) -> int:
     from warden.receipts.evidence import build_bundle
 
-    bundle = build_bundle(cfg.data_dir, cfg.keys_dir, cfg.receipts_path, cfg.receipt_signer, args.slip)
-    text = json.dumps(bundle, indent=2, sort_keys=True)
+    bundle = build_bundle(cfg.data_dir, cfg.keys_dir, cfg.receipts_path, cfg.receipt_signer, args.slip,
+                          anchor=anchor_for(cfg.checkpoint, cfg.receipt_signer))
+    if args.checkpoint_out:
+        if not args.out:
+            raise CliError("--checkpoint-out requires --out")
+        publish(bundle, Path(args.out), args.checkpoint_out, cfg.receipt_signer)
+        print(f"keep the trusted checkpoint separately: {args.checkpoint_out}")
+    elif args.out:
+        Path(args.out).write_text(json.dumps(bundle, indent=2, sort_keys=True) + "\n")
     if args.out:
-        Path(args.out).write_text(text + "\n")
         s = bundle["summary"]
         print(f"wrote {args.out}: {s['receipts']} receipts ({s['denied']} blocked, {s['tripwires']} tripwires), "
               f"log verified={bundle['log']['verified']}, head {bundle['log']['head'] or '(empty)'}")
     else:
-        print(text)
+        print(json.dumps(bundle, indent=2, sort_keys=True))
     return 0 if bundle["log"]["verified"] else 1
 
 
+def _verify_receipts(cfg, checkpoint=None):
+    anchor = anchor_for(checkpoint or cfg.checkpoint, cfg.receipt_signer)
+    return verify_log(cfg.receipts_path, store.load_keyring(cfg.keys_dir), cfg.receipt_signer, anchor=anchor)
+
+
 def cmd_receipts_verify(cfg, args) -> int:
-    check = verify_log(cfg.receipts_path, store.load_keyring(cfg.keys_dir), cfg.receipt_signer)
+    check = verify_bundle(args.bundle, args.checkpoint) if args.rc_cmd == "verify-bundle" else _verify_receipts(
+        cfg, args.checkpoint)
     if check.ok:
         print(f"OK: {check.count} receipts verified; head {check.head or '(empty)'}")
         return 0
@@ -360,8 +415,6 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("actions", help="list actions a slip can allow or deny").set_defaults(fn=cmd_actions)
 
     mc = sub.add_parser("mcp", help="run the MCP server agents use (stdio); needs `warden proxy` and $WARDEN_AGENT_TOKEN")
-    mc.add_argument("--proxy-host")
-    mc.add_argument("--proxy-port", type=int)
     mc.set_defaults(fn=cmd_mcp)
 
     sg = sub.add_parser("suggest", help="suggest tripwires from red-team findings (SARIF 2.1)")
@@ -373,8 +426,11 @@ def build_parser() -> argparse.ArgumentParser:
     dc.add_argument("--keys-dir", action="append", help="Warden keys dir to check (repeatable)")
     dc.add_argument("--data-dir", action="append", help="Warden data dir to check (repeatable)")
     dc.add_argument("--no-default-paths", action="store_true", help="don't check the config's keys/data dirs")
-    dc.add_argument("--proxy-host")
-    dc.add_argument("--proxy-port", type=int)
+    for client in (mc, dc):
+        client.add_argument("--proxy-host", help="proxy hostname or IP address (HTTPS required off loopback)")
+        client.add_argument("--proxy-port", type=int)
+        client.add_argument("--tls", action="store_true", help="require verified HTTPS even on loopback")
+        client.add_argument("--ca-file", type=Path, help="PEM CA bundle for the proxy (implies --tls)")
     dc.add_argument("--offline", action="store_true", help="skip network checks")
     dc.set_defaults(fn=cmd_doctor)
 
@@ -396,6 +452,8 @@ def build_parser() -> argparse.ArgumentParser:
     px = sub.add_parser("proxy", help="run the GitHub API proxy")
     px.add_argument("--host")
     px.add_argument("--port", type=int)
+    px.add_argument("--tls-cert", type=Path, help="PEM certificate chain (required off loopback)")
+    px.add_argument("--tls-key", type=Path, help="PEM private key matching --tls-cert")
     px.set_defaults(fn=cmd_proxy)
 
     key = sub.add_parser("key", help="manage signing keys").add_subparsers(dest="key_cmd", required=True)
@@ -426,16 +484,23 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--slip", dest="slip_id")
     rl.add_argument("--agent", dest="agent_id")
     rl.add_argument("--issuer")
-    rl.add_argument("--decision", choices=("allow", "deny"))
+    rl.add_argument("--decision", choices=("allow", "deny", "result"))
     rl.add_argument("--repo")
     rl.add_argument("--action")
     rl.add_argument("--limit", type=int, help="only the last N matches")
     rl.add_argument("--json", action="store_true", help="one JSON receipt per line")
     rl.set_defaults(fn=cmd_receipts_list)
-    rc.add_parser("verify", help="verify order, hash chain and signatures").set_defaults(fn=cmd_receipts_verify)
+    rv = rc.add_parser("verify", help="verify order, hash chain and signatures")
+    rv.add_argument("--checkpoint", type=Path, help="require the trusted prefix to still be present")
+    rv.set_defaults(fn=cmd_receipts_verify)
+    rb = rc.add_parser("verify-bundle", help="verify exported evidence offline using a trusted checkpoint")
+    rb.add_argument("bundle", type=Path)
+    rb.add_argument("--checkpoint", required=True, type=Path)
+    rb.set_defaults(fn=cmd_receipts_verify)
     re_ = rc.add_parser("export", help="evidence bundle (JSON) for auditors and compliance reports")
     re_.add_argument("--out", help="file to write (default: stdout)")
     re_.add_argument("--slip", help="only this slip's approvals and receipts")
+    re_.add_argument("--checkpoint-out", type=Path, help="create a new independent checkpoint for a full --out export")
     re_.set_defaults(fn=cmd_receipts_export)
 
     sq = slip.add_parser("requests", help="list slip requests from agents (pending by default)")
@@ -464,6 +529,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if getattr(args, "rc_cmd", None) == "verify-bundle":
+            return args.fn(None, args)  # independent of the local proxy configuration and key store
         return args.fn(config_mod.load(args.config), args)
     except (CliError, ValueError, OSError, RuntimeError) as e:
         print(_safe(f"error: {e}"), file=sys.stderr)  # errors can quote agent-supplied text

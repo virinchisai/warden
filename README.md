@@ -1,6 +1,12 @@
 # 🛡️ Warden
 
-**Permission slips for AI agents.** An agent asks for exactly the access it needs, a human signs off, and Warden makes sure the agent can't do anything else on GitHub. It keeps a tamper-proof record of everything the agent tried.
+**Permission slips for AI agents on GitHub.** Let an agent propose a fix while a human controls what reaches the repository. Warden checks GitHub REST calls against signed, short-lived permissions, blocks prohibited actions and records decisions and upstream results in a tamper-evident log.
+
+[![Warden demo showing an approved fix, an open pull request, a blocked merge, revoked access and offline verification of 14 signed receipts](docs/media/warden-demo.gif)](docs/media/warden-demo.mp4)
+
+**[Watch the 36-second walkthrough (MP4)](docs/media/warden-demo.mp4)** · [Run it locally](#three-minute-evaluation)
+
+The demo uses simulated GitHub data. The agent opens a pull request, Warden blocks its merge, and the next read fails because the slip has been revoked.
 
 [Why](#-why-warden) · [How it works](#-how-it-works) · [Try it](#-try-it-in-one-command) · [Key ideas](#-key-ideas) · [Use it with your agent](#-use-it-with-your-agent) · [Security model](#-what-it-protects-against) · [Reference](#-reference)
 
@@ -14,7 +20,7 @@ AI coding and security agents (Claude Code, Codex and others) are now trusted to
 |---|---|
 | The agent gets a broad, long-lived GitHub token | The agent gets **no GitHub token at all**, only a Warden token |
 | Text hidden in the code it reads can make it merge to `main` or touch other repos | Every call is checked against a **slip a human signed**. Anything not on it is blocked |
-| Nobody can prove later who allowed what | Every call, allowed or blocked, gets a **signed, tamper-evident receipt** naming the human who approved it |
+| Investigators need to know who approved a change and whether it happened | Signed receipts link policy decisions to the approving slip and record the GitHub response when available |
 | Leaked or forgotten tokens work for years | Slips expire in minutes, and one command cuts an agent off |
 
 ---
@@ -31,7 +37,7 @@ flowchart LR
     W -- "4. signed receipt<br/>for every call" --> R[("🧾 Receipt log")]
 ```
 
-Warden sits between the agent and GitHub, and it holds the only GitHub credential. The agent can't go around it, because it has nothing to go around it with.
+Warden sits between the agent and GitHub. Keep GitHub credentials and signing keys on the proxy host and restrict the agent's direct network access. The [deployment guide](docs/deployment.md) describes the isolation Warden depends on.
 
 ### One request, start to finish
 
@@ -51,14 +57,41 @@ sequenceDiagram
     W->>G: allowed
     A->>W: merge the PR itself
     W-->>A: ⛔ blocked: tripwire, all its slips revoked
-    Note over W: every step above is a signed receipt
+    Note over W: Signed decisions and linked GitHub results
 ```
 
 ---
 
 ## 🚀 Try it in one command
 
-Needs Python 3.12+ and [uv](https://docs.astral.sh/uv/). Everything runs on your machine against a fake GitHub, so there's no token, account or network to set up.
+### Three-minute evaluation
+
+Use Python 3.12+ and [uv](https://docs.astral.sh/uv/). The first run may download dependencies. The walkthrough uses a real MCP client, a scripted approval and a simulated GitHub server on loopback. It needs no GitHub account or API credentials.
+
+```bash
+uv run --locked --extra pq python scripts/pilot_demo.py
+```
+
+Expect these milestones and the location of a new report under `data/pilot-*/`.
+
+```text
+1  Approve a fix for acme/api using a temporary approver key.
+2  Pull request opened on the simulated repository (HTTP 201).
+3  Merge blocked. Warden revoked the slip and refused the next read.
+4  Verified 14 signed receipts offline.
+```
+
+Open the printed `index.html` and expand each decision. Look for the successful PR response, the blocked merge and the refusal of the next read. The script removes the temporary signing keys before checking the exported evidence. From the output directory you can repeat that check with the installed CLI.
+
+```bash
+warden receipts verify-bundle evidence.json --checkpoint checkpoint.json
+```
+
+To use the same output paths as the video, run `uv run --locked --extra pq python scripts/pilot_demo.py --out demo` from the checkout. Pick a new directory each time. The script preserves existing directories.
+
+The demo keeps both files together for convenience. In production, retain the checkpoint through an independent, trusted channel. See [audit and recovery instructions](docs/deployment.md#5-checkpoint-back-up-and-recover).
+
+### Detailed walkthroughs
 
 ```bash
 uv run --extra pq python scripts/crypto_fix_demo.py
@@ -124,6 +157,10 @@ uv run --extra pq python scripts/closed_loop_demo.py
 
 ## 🔌 Use it with your agent
 
+For a team pilot, follow the [Linux deployment guide](docs/deployment.md) with [a systemd service](deploy/warden.service), [GitHub App and policy settings](deploy/warden.toml), health checks and a recovery procedure.
+
+**Remote agents require HTTPS.** Warden allows plain HTTP only on loopback (`localhost`, `127.0.0.1`, or `::1`). The local demos work unchanged. If you used remote HTTP, configure the proxy certificate and the agent's trust settings together before reconnecting. The client never falls back to HTTP after a TLS failure.
+
 <details>
 <summary><b>1. On the Warden host</b> (a separate OS user or machine from the agent)</summary>
 
@@ -132,21 +169,41 @@ uv sync --extra pq
 uv run warden key new --owner you@example.com     # your approver key
 uv run warden key new --owner warden-proxy        # signs the receipts
 uv run warden agent add claude-code               # prints the agent's token, once
-uv run warden proxy                               # holds the only GitHub credential
 ```
 
-Give the proxy a GitHub credential: a GitHub App (recommended, set it under `[proxy.github_app]` in `config/warden.example.toml`) or `$GITHUB_TOKEN`.
+Give the proxy a GitHub App credential (recommended, see `[proxy.github_app]` in [the example config](config/warden.example.toml)) or set `GITHUB_TOKEN` on the proxy host.
+
+For a local agent under a separate OS user, start the proxy with `uv run warden proxy`. It listens on `127.0.0.1:8787` by default.
+
+For remote agents, use a private interface address and a certificate for the DNS name agents will use. In this example, `warden.example.com` resolves to `10.0.0.5` and appears in the certificate's subject alternative names.
+
+```bash
+uv run warden proxy --host 10.0.0.5 --port 8787 \
+  --tls-cert /etc/warden/fullchain.pem --tls-key /etc/warden/server.key
+```
+
+Supply a PEM certificate chain and its matching unencrypted PEM private key. Restrict the key to the proxy service account. The proxy refuses to start on a non-loopback address without both files. Restart the proxy after replacing them. These files are separate from the GitHub App and receipt signing keys.
 
 </details>
 
 <details>
-<summary><b>2. Where the agent runs</b> (it needs only the proxy's address and its token)</summary>
+<summary><b>2. Where the agent runs</b></summary>
+
+Set `WARDEN_AGENT_TOKEN` in the agent's environment using the token from step 1. The single quotes below keep the [environment variable reference](https://code.claude.com/docs/en/mcp#environment-variable-expansion-in-mcpjson) in the project config so the token stays out of the file.
+
+For a proxy on another machine with a private certificate authority (CA), give the agent the **public CA bundle**. Use the same hostname, port and trust settings for `doctor` and `mcp`. Pass a bare hostname or IP address to `--proxy-host`.
 
 ```bash
-export WARDEN_AGENT_TOKEN=wag_...                 # from `warden agent add`
-warden doctor --no-default-paths                  # finds ways around Warden; fix every FAIL
-claude mcp add --scope project warden -e WARDEN_AGENT_TOKEN=$WARDEN_AGENT_TOKEN -- warden mcp --proxy-host <warden-host>
+warden doctor --no-default-paths --proxy-host warden.example.com --ca-file /etc/warden/ca.pem
+claude mcp add --env 'WARDEN_AGENT_TOKEN=${WARDEN_AGENT_TOKEN}' --scope project --transport stdio warden -- \
+  warden mcp --proxy-host warden.example.com --ca-file /etc/warden/ca.pem
 ```
+
+Look for `proxy TLS: verified warden.example.com:8787` and resolve any `FAIL` results before connecting. The TLS probe checks the certificate chain and hostname without sending your agent token. To check agent authentication, call `slip_status` through MCP. A new agent should report `none`.
+
+- **System trust** — Omit `--ca-file` from both commands when the system already trusts the issuer. On a certificate error, check the hostname, expiry, chain and CA bundle.
+- **Same machine** — For the default local HTTP proxy, omit `--proxy-host` and `--ca-file`. Pass `--keys-dir` and `--data-dir` to `doctor` instead of `--no-default-paths` to check the proxy's actual directories. For HTTPS on loopback, pass `--tls` or `--ca-file` to both clients.
+- **Custom port** — Pass `--proxy-port` to both clients if the proxy uses a port other than 8787.
 
 The agent now has these tools:
 - `request_slip`, `slip_status`
@@ -183,7 +240,7 @@ Approving a new slip for an agent replaces its old one, so each agent has exactl
 |---|---|
 | An agent that holds only its Warden token, even one hijacked by prompt injection: it can do only what its slip allows | An agent running as the **same OS user** as Warden: it could read the approver's keys |
 | Merging, writing to `main`, approving reviews: blocked, and the agent loses its access | Work done with a credential Warden never sees |
-| Edited, deleted or reordered receipts: verification fails | Receipts cut off the **end** of the log. Keep a copy of `log.head` from `receipts export` elsewhere |
+| Verification detects changes inside the chain. A trusted checkpoint detects removal through its recorded head | Removal of newer receipts after the last independent checkpoint |
 | Warden itself down: calls fail closed, nothing goes through unrecorded | |
 
 <details>
@@ -194,7 +251,7 @@ Approving a new slip for an agent replaces its old one, so each agent has exactl
   - a GitHub token is in the environment;
   - `gh` is logged in;
   - the agent can read Warden's files;
-  - the proxy is unreachable.
+  - the proxy is unreachable or its TLS certificate fails verification.
 - Block the agent's direct network access to `api.github.com` for full control. Without a credential, direct access allows only public reads.
 
 </details>
@@ -209,7 +266,8 @@ Approving a new slip for an agent replaces its old one, so each agent has exactl
 ```bash
 uv sync --extra pq        # the pq extra adds the hybrid post-quantum signers
 cp config/warden.example.toml config/warden.toml
-uv run pytest -q
+uv run --locked --extra pq pytest -q
+uvx ruff@0.12.12 check .
 ```
 
 `keys/` and `data/` are created on first use and are gitignored. Config is read from `--config`, then `$WARDEN_CONFIG`, then `config/warden.toml`.
@@ -234,12 +292,25 @@ uv run warden proxy                                    # the GitHub API proxy
 uv run warden mcp --proxy-host <host>                  # the agent's MCP server (needs $WARDEN_AGENT_TOKEN)
 uv run warden doctor                                   # run where the agent runs
 uv run warden receipts list | verify | export
+uv run warden receipts list --decision result --json
+uv run warden receipts export --out evidence.json --checkpoint-out checkpoint.json
+uv run warden receipts verify --checkpoint checkpoint.json
+uv run warden receipts verify-bundle evidence.json --checkpoint checkpoint.json
 ```
 
 </details>
 
 <details>
 <summary><b>Calling the proxy directly (without MCP)</b></summary>
+
+For a remote proxy, use HTTPS and the same CA bundle as the agent. Omit `--cacert` for a system-trusted issuer.
+
+```bash
+curl --cacert /etc/warden/ca.pem https://warden.example.com:8787/_warden/slip \
+  -H "Authorization: Bearer $WARDEN_AGENT_TOKEN"
+```
+
+For a local HTTP proxy, a request to open a pull request looks like this.
 
 ```bash
 curl -X POST http://127.0.0.1:8787/repos/acme/api/pulls \

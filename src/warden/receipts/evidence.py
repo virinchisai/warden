@@ -8,12 +8,14 @@ not a certification.
 """
 
 import json
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
 from warden.slips import Slip, requests, store
 
-from .log import read_receipts, verify_log
+from .log import verify_entries
+from .model import Receipt
 
 CONTROLS = [
     {"framework": "SOC 2", "control": "CC6.1 Logical access",
@@ -29,20 +31,21 @@ CONTROLS = [
 ]
 
 LIMITS = [
-    "The hash chain shows receipts were not edited, removed or reordered; it cannot show that none were cut "
-    "from the end. Compare log.head with a copy stored elsewhere.",
+    "Tail removal is detectable only through a trusted checkpoint kept separately. "
+    "Approvals and summaries are export metadata. Only the receipts carry proxy signatures.",
     "Receipts cover only calls that went through Warden. Run `warden doctor` in the agent's environment to "
     "check it had no other route to GitHub.",
 ]
 
 
 def build_bundle(data_dir: Path, keys_dir: Path, receipts_path: Path, receipt_signer: str,
-                 slip_id: str | None = None, now: int | None = None) -> dict:
+                 slip_id: str | None = None, now: int | None = None, *, anchor=None) -> dict:
     data_dir = Path(data_dir)
     keyring = store.load_keyring(keys_dir)
-    check = verify_log(receipts_path, keyring, receipt_signer)
+    lines = receipts_path.read_text().splitlines() if receipts_path.exists() else []
+    check = verify_entries(lines, keyring, receipt_signer, anchor=anchor)
     try:
-        all_receipts = read_receipts(receipts_path)
+        all_receipts = [Receipt.from_dict(json.loads(line)) for line in lines]
     except (ValueError, TypeError):  # unreadable line: verification already reports where
         all_receipts = []
     receipts = [r for r in all_receipts if slip_id in (None, r.slip_id)]
@@ -58,6 +61,9 @@ def build_bundle(data_dir: Path, keys_dir: Path, receipts_path: Path, receipt_si
                  for r in requests.list_requests(data_dir / "requests") if slip_id in (None, r.get("slip_id"))]
     kids = {r.kid for r in receipts} | {s["kid"] for s in slips.values()}
     denied = [r for r in receipts if r.decision == "deny"]
+    allowed = {r.hash for r in receipts if r.decision == "allow"}
+    results = [r for r in receipts if r.decision == "result"]
+    linked = {r.context.get("decision_hash") for r in results}
     revoked = store.load_revoked(data_dir / "revocations.jsonl")
     return {
         "format": "warden-evidence/1",
@@ -65,11 +71,14 @@ def build_bundle(data_dir: Path, keys_dir: Path, receipts_path: Path, receipt_si
         "filter": {"slip_id": slip_id},
         "log": {"verified": check.ok, "count": check.count, "head": check.head, "error": check.error},
         "summary": {
-            "receipts": len(receipts), "allowed": len(receipts) - len(denied), "denied": len(denied),
+            "receipts": len(receipts), "allowed": len(allowed), "denied": len(denied),
+            "upstream": dict(Counter(r.context.get("state", "unknown") for r in results)),
+            "without_result": len(allowed - linked),
             "tripwires": sum("Tripwire" in r.reason for r in denied),
             "agents": sorted({r.agent_id for r in receipts if r.agent_id}),
             "approvers": sorted({s["approved_by"] for s in slips.values()}),
-            "agents_cut_off": sorted(revoked.agents),
+            "agents_cut_off": sorted(set(revoked.agents) - {"*"}),
+            "recovery_cutoff": revoked.agents.get("*"),
         },
         "approvals": approvals,
         "slips": list(slips.values()),

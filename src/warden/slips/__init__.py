@@ -4,6 +4,8 @@ from .presets import PRESETS, build_scope
 from . import agents, requests
 
 __all__ = [
+    "agents",
+    "requests",
     "CLOCK_SKEW_SECONDS",
     "MAX_TTL_SECONDS",
     "Decision",

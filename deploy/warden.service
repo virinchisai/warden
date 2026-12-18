@@ -1,0 +1,30 @@
+[Unit]
+Description=Warden GitHub permission gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=warden
+Group=warden
+WorkingDirectory=/opt/warden
+StateDirectory=warden
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/warden/.venv/bin/warden --config /etc/warden/warden.toml proxy
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

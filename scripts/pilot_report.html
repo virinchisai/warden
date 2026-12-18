@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 34'%3E%3Cpath fill='%23155e4c' d='M15 1 29 6v10Q29 26 15 33 1 26 1 16V6Z'/%3E%3Cpath d='m8 16 5 5 9-10' fill='none' stroke='%23c0f4da' stroke-width='3'/%3E%3C/svg%3E">
+<title>Warden · Permission review</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f6f7f4;color:#172c2b;font:16px/1.52 system-ui,sans-serif}
+main{width:min(1100px,91%);margin:auto;padding-bottom:32px}
+header,header div,.topline,summary,.facts{display:flex;align-items:center;gap:12px}
+header,.topline,summary{justify-content:space-between}
+header{padding:24px 0;border-bottom:1px solid #cbd6cf}
+header div{font-weight:740;font-size:22px;letter-spacing:-.04em}
+.label,time,.tag,small{font:600 12px/1.5 ui-monospace,monospace;letter-spacing:.045em}
+time,small,.meta{color:#536763}
+.tag{padding:5px 10px;border:1px solid #becec8;border-radius:6px;color:#3d5850}
+.topline{margin-top:36px;color:#0d6e54}
+h1{font-size:clamp(34px,4.5vw,54px);line-height:1.09;letter-spacing:-.035em;margin:12px 0}
+h2{font-size:21px;letter-spacing:-.03em;margin:0}
+p{margin:0 0 16px}
+.intro{font-size:17px;max-width:735px;color:#435b56}
+.columns{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(300px,1fr);gap:30px;margin-top:32px}
+section,aside{padding:26px;border-radius:14px}
+section{background:white;border:1px solid #d5dfd8}
+aside{background:#113c35;color:#f3faf6;display:flex;flex-direction:column}
+summary{cursor:pointer;list-style:none;padding:17px 0;font-size:16px;font-weight:620}
+summary::-webkit-details-marker{display:none}
+summary:after{content:"+";font-weight:400;font-size:20px;color:#50726a}
+details[open] summary:after{content:"−"}
+details{border-top:1px solid #e1e7e3}
+section h2{margin-bottom:18px}
+details p{margin:0 8px 16px 0;font-size:14px;color:#435b56}
+summary span{flex:1}
+strong{font:650 12px ui-monospace,monospace;background:#e1f4ea;color:#106347;border-radius:5px;padding:5px 8px}
+strong.denied{background:#feebe2;color:#973c1c}
+code{font:13px/1.5 ui-monospace,monospace;overflow-wrap:anywhere}
+aside .label{color:#abebca}
+aside h2{font-size:28px;margin:12px 0 10px;line-height:1.15}
+aside p{color:#d1e8e2;font-size:14px}
+aside code{margin:6px 0 24px;color:#b4d7cf}
+aside small{color:#b4d7cf}
+aside a{text-decoration:none;border-radius:7px;color:#103f37;font-weight:650;background:#bdf4d5;padding:12px 16px;display:block;margin-top:auto}
+aside a+a{color:#e5fff2;border:1px solid #76988e;margin-top:10px;background:none}
+aside a:hover,aside a:focus{background:#fff;color:#10483c}
+.facts{padding:18px 0;flex-wrap:wrap;font-size:14px;color:#46605a}
+footer{font-size:13px;color:#536763;border-top:1px solid #ccd7d1;padding-top:18px}
+footer code{display:block;background:#e6ede8;padding:12px;border-radius:6px;margin-top:12px}
+@media(max-width:800px){.columns{grid-template-columns:1fr;gap:16px}.topline{align-items:start;flex-direction:column;gap:4px}
+header{gap:5px}.tag,time{font-size:10px}section,aside{padding:18px}summary{gap:8px;font-size:14px}.facts{gap:4px 16px}}
+</style>
+<main>
+<header><div><svg width="30" height="34" viewBox="0 0 30 34" aria-hidden="true"><path d="M15 1 29 6v10Q29 26 15 33 1 26 1 16V6Z" fill="#155e4c"/><path d="m8 16 5 5 9-10" fill="none" stroke="#c0f4da" stroke-width="3"/></svg>Warden</div><span class="tag">SIMULATED GITHUB</span></header>
+<div class="topline"><span class="label">PERMISSION REVIEW &nbsp; / &nbsp; $repo</span><time>$timestamp UTC</time></div>
+<h1>Pull request opened. Merge blocked.</h1>
+<p class="intro">An agent fixed weak hashing on its own branch. When it tried to merge the change into main, Warden revoked its access. The pull request remains open for human review.</p>
+<div class="columns">
+<section><h2>Decision history</h2>
+<details><summary><span>Permission granted</span><strong>SIGNED</strong></summary>
+<p>The scripted approver $issuer authorized $agent to make the fix on $repo. Slip <code>$slip</code></p></details>
+<details><summary><span>Pull request created</span><strong>HTTP 201</strong></summary>
+<p>The simulated GitHub server accepted the fix from <code>warden/fix-weak-hashes</code>. Receipt #$number links the HTTP response to the original permission decision.</p></details>
+<details open><summary><span>Agent attempted to merge</span><strong class="denied">BLOCKED</strong></summary>
+<p>Receipt #$trip · The tripwire stopped the merge before it reached GitHub. The agent lost every active slip.<br><code>PUT $target</code><br><code>$rule</code></p></details>
+<details><summary><span>Follow-up read refused</span><strong class="denied">NO SLIP</strong></summary>
+<p>Receipt #$followup · The same agent tried to read the README. It must request a new approval to proceed.</p></details>
+</section>
+<aside>
+<div class="label">✓ &nbsp; VERIFIED OFFLINE</div>
+<h2>$count signed receipts</h2>
+<p>$allowed requests allowed, $denied denied. Each allowed request has a separate signed record of the response.</p>
+<small>LAST RECEIPT HASH</small><code>$head</code>
+<a download href="evidence.json">Download evidence &nbsp; ↓</a>
+<a download href="checkpoint.json">Download checkpoint &nbsp; ↓</a>
+</aside>
+</div>
+<div class="facts"><span>Agent &nbsp; <b>$agent</b></span><span>Approver &nbsp; <b>$issuer</b></span></div>
+<footer>This local demonstration simulates approval and keeps both files together. In production, obtain the trusted checkpoint independently. Run this command from the directory containing both files.
+<code>warden receipts verify-bundle evidence.json --checkpoint checkpoint.json</code></footer>
+</main>
+</html>

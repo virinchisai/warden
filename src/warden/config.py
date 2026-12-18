@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from warden import signer
+from warden.policy import Policy
+from warden.proxy.routes import ACTIONS
 from warden.slips import MAX_TTL_SECONDS
 
 DEFAULT_PATH = "config/warden.toml"
@@ -27,6 +29,11 @@ class Config:
     github_app_id: str = ""
     github_installation_id: str = ""
     github_app_key: Path | None = None  # the app's .pem private key
+    tls_cert: Path | None = None  # proxy certificate chain
+    tls_key: Path | None = None  # proxy private key
+    ca_file: Path | None = None  # agent trust bundle for the proxy
+    policy: Policy = Policy()
+    checkpoint: Path | None = None
 
     @property
     def slips_dir(self) -> Path:
@@ -58,6 +65,16 @@ def load(path: str | None = None) -> Config:
     signing, paths, slips = raw.get("signing", {}), raw.get("paths", {}), raw.get("slips", {})
     proxy, receipts = raw.get("proxy", {}), raw.get("receipts", {})
     app = proxy.get("github_app", {})
+    if "checkpoint" in receipts and not (isinstance(receipts["checkpoint"], str) and receipts["checkpoint"].strip()):
+        raise ValueError("receipts.checkpoint must be a non-empty file path")
+
+    def tls_path(name: str) -> Path | None:
+        if name not in proxy:
+            return None
+        if not isinstance(proxy[name], str) or not proxy[name].strip():
+            raise ValueError(f"proxy.{name} must be a non-empty file path")
+        return Path(proxy[name])
+
     cfg = Config(
         algorithm=signing.get("algorithm", Config.algorithm),
         digest=signing.get("digest", Config.digest),
@@ -72,6 +89,11 @@ def load(path: str | None = None) -> Config:
         github_app_id=str(app.get("app_id", "")),
         github_installation_id=str(app.get("installation_id", "")),
         github_app_key=Path(app["private_key"]) if app.get("private_key") else None,
+        tls_cert=tls_path("tls_cert"),
+        tls_key=tls_path("tls_key"),
+        ca_file=tls_path("ca_file"),
+        policy=Policy.parse(raw["policy"], ACTIONS) if "policy" in raw else Policy(),
+        checkpoint=Path(receipts["checkpoint"]) if "checkpoint" in receipts else None,
     )
     if cfg.github_app_id and not (cfg.github_installation_id and cfg.github_app_key):
         raise ValueError("[proxy.github_app] needs app_id, installation_id and private_key")

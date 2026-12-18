@@ -9,14 +9,16 @@ stdout carries the MCP protocol, so nothing here prints.
 
 import base64
 import binascii
-import http.client
 import json
 import re
+import ssl
+from pathlib import Path
 from urllib.parse import quote
 
 from mcp.server.mcpserver import MCPServer
 
 from warden.slips import PRESETS
+from warden.transport import ProxyEndpoint
 
 INSTRUCTIONS = """Warden controls this agent's GitHub access. You have no GitHub token; every GitHub call
 must go through these tools, and each one is checked against a permission slip a human signed.
@@ -49,8 +51,9 @@ class WardenAgentClient:
     Holds only the proxy address and this agent's token: no slips, keys or GitHub credentials.
     """
 
-    def __init__(self, proxy_host: str, proxy_port: int, agent_token: str):
-        self.proxy = (proxy_host, proxy_port)
+    def __init__(self, proxy_host: str, proxy_port: int, agent_token: str, *,
+                 tls: bool = False, ca_file: Path | None = None):
+        self.proxy = ProxyEndpoint(proxy_host, proxy_port, tls=tls, ca_file=ca_file)
         self._token = agent_token
 
     def _call(self, method: str, path: str, body: dict | None = None) -> dict:
@@ -60,13 +63,17 @@ class WardenAgentClient:
         if body is not None:
             payload = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
-        conn = http.client.HTTPConnection(*self.proxy, timeout=60)
+        conn = self.proxy.connection()
         try:
             conn.request(method.upper(), path, body=payload, headers=headers)
             resp = conn.getresponse()
             raw, decision = resp.read(), resp.getheader("X-Warden-Decision", "")
+        except ssl.SSLCertVerificationError as e:
+            return {"status": 0, "decision": "error",
+                    "reason": f"proxy certificate verification failed for {self.proxy.host}: {e.verify_message}"}
         except OSError as e:
-            return {"status": 0, "decision": "error", "reason": f"cannot reach the Warden proxy at {self.proxy}: {e}"}
+            return {"status": 0, "decision": "error",
+                    "reason": f"cannot reach the Warden proxy at {self.proxy.host}:{self.proxy.port}: {e}"}
         finally:
             conn.close()
         try:

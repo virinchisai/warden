@@ -7,12 +7,17 @@ GitHub token. The agent's Authorization header is never forwarded.
 
 import http.client
 import json
+import socket
+import ssl
 import sys
 import threading
 from collections import defaultdict
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import SplitResult, urlsplit
+
+from warden.transport import listener_host
 
 from . import routes
 from .enforce import Enforcer, Outcome
@@ -47,6 +52,7 @@ def _request(u: SplitResult, method: str, path: str, headers: dict, body: bytes 
 
 
 Token = str | None | Callable[[], str]  # a fixed token, none, or a provider (e.g. GitHub App) called per request
+RecordResult = Callable[[str, int, str], None]
 
 
 def _auth(token: Token) -> dict:
@@ -87,12 +93,42 @@ def make_server(
     enforcer: Enforcer,
     upstream: str,
     token: Token,
-    on_outcome: Callable[[Outcome], None] = log_outcome,
+    on_outcome: Callable[[Outcome], RecordResult | None] = log_outcome,
     agent_api=None,
+    *,
+    tls_cert: Path | None = None,
+    tls_key: Path | None = None,
 ) -> ThreadingHTTPServer:
     """Build (not start) the proxy. `on_outcome` must record every decision; if it
     raises, the request is refused, so nothing is forwarded unrecorded."""
     u = _parse_upstream(upstream)
+    host = listener_host(host, tls_cert, tls_key)
+    context = None
+    if tls_cert is not None:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(tls_cert, tls_key, password=b"")
+
+    class Server(ThreadingHTTPServer):
+        address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        daemon_threads = False  # drain in-flight requests before marking a clean shutdown
+
+        def server_close(self):
+            super().server_close()
+            if enforcer is not None:
+                enforcer.close()
+
+        def process_request_thread(self, request, client_address):
+            # A slow handshake must not block acceptance of other connections.
+            if context is not None:
+                try:
+                    request.settimeout(TIMEOUT_SECONDS)
+                    request = context.wrap_socket(request, server_side=True)
+                except OSError:
+                    request.close()
+                    return
+            super().process_request_thread(request, client_address)
+
     # One lock per PR, held from decision to forward: otherwise an agent could check a merge
     # against base 'dev', then retarget the PR to 'main' before the merge is sent.
     # shortcut: in-process only and never pruned; use a shared lock if several proxies run.
@@ -132,6 +168,18 @@ def make_server(
             self._send(status, [("Content-Type", "application/json")], body, outcome)
 
         def _handle(self):
+            if enforcer.halted.is_set():
+                return self._refuse(503, {"decision": "deny", "rule": "storage-failure", "reason": "proxy halted"})
+            try:
+                self._dispatch()
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                self.close_connection = True
+            except (OSError, ValueError, KeyError, TypeError):
+                self.close_connection = True
+                return self._refuse(503, {"decision": "deny", "rule": "storage-failure",
+                                          "reason": "could not verify local state"})
+
+        def _dispatch(self):
             if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
                 return self._refuse(411, {"decision": "deny", "rule": "bad-request", "reason": "chunked bodies not supported"})
             try:
@@ -163,21 +211,45 @@ def make_server(
         def _decide_and_forward(self, body: bytes, slip_token, agent_id):
             outcome = enforcer.decide(self.command, self.path, slip_token, agent_id, body)
             try:
-                on_outcome(outcome)
+                finish = on_outcome(outcome)
             except Exception as e:
+                enforcer.halted.set()
                 record = {**outcome.to_record(), "decision": "deny", "reason": f"decision could not be recorded: {e}"}
-                return self._refuse(500, record, outcome)
+                return self._refuse(500, record)
             if not outcome.decision.allowed:
                 return self._refuse(403, outcome.to_record(), outcome)
-
             headers = {k: self.headers[k] for k in FORWARD_REQUEST_HEADERS if self.headers.get(k)}
+            state, status, request_id = "not-sent", 0, ""
+            error, error_status = "", 502
             try:
                 headers.update(_auth(token))
-                status, resp_headers, resp_body = _request(u, self.command, self.path, headers, body or None)
-            except (OSError, ValueError) as e:  # ValueError: token provider got a bad response
-                return self._refuse(502, {**outcome.to_record(), "reason": f"upstream error: {e}"}, outcome)
+                if not enforcer.still_active(outcome.slip):
+                    error, error_status = "permission no longer active before forwarding", 403
+                else:
+                    state = "unknown"
+                    status, resp_headers, resp_body = _request(u, self.command, self.path, headers, body or None)
+                    state = "success" if 200 <= status < 300 else "http-error" if status >= 400 else "redirect"
+                    request_id = next((v[:128] for k, v in resp_headers if k.lower() == "x-github-request-id"), "")
+            except (OSError, ValueError, http.client.HTTPException) as e:
+                if state == "not-sent":
+                    error = f"upstream error: {e}"
+                else:
+                    state = "timeout" if isinstance(e, TimeoutError) else "unknown"
+                    error = f"upstream {state}. Check GitHub before retrying"
+            try:
+                if finish is not None:
+                    finish(state, status, request_id)
+            except Exception:
+                enforcer.halted.set()
+                error = "could not record the upstream result. Proxy halted. Check GitHub before retrying"
+                error_status = 503
+            if error:
+                # The decision was allowed. A transport failure does not establish whether a write landed.
+                record = {"decision": "error", "rule": "upstream-result", "reason": error}
+                payload = json.dumps({"message": error, "warden": record}).encode()
+                return self._send(error_status, [("Content-Type", "application/json")], payload, outcome)
             self._send(status, resp_headers, resp_body, outcome)
 
         do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _handle
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return Server((host, port), Handler)

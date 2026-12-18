@@ -1,8 +1,7 @@
 """HTTP proxy in front of the GitHub REST API.
 
-The agent sends its slip in X-Warden-Slip and its ID in X-Warden-Agent. The proxy
-decides, records the outcome, then forwards allowed calls with the proxy's own
-GitHub token. The agent's Authorization header is never forwarded.
+Only a registered agent bearer token authenticates a request. The proxy selects
+the approved slip from local storage and supplies its own upstream credential.
 """
 
 import http.client
@@ -180,31 +179,30 @@ def make_server(
                                           "reason": "could not verify local state"})
 
         def _dispatch(self):
-            if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
-                return self._refuse(411, {"decision": "deny", "rule": "bad-request", "reason": "chunked bodies not supported"})
+            if "Transfer-Encoding" in self.headers or len(self.headers.get_all("Content-Length", [])) > 1:
+                return self._refuse(411, {"decision": "deny", "rule": "bad-request", "reason": "unsupported request framing"})
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 length = -1
             if not 0 <= length <= MAX_BODY_BYTES:
                 return self._refuse(413, {"decision": "deny", "rule": "bad-request", "reason": "missing, bad or too large Content-Length"})
-            slip_token, agent_id = self.headers.get("X-Warden-Slip"), self.headers.get("X-Warden-Agent")
-            token_mode = agent_api is not None and (self.headers.get("Authorization") or "").startswith("Bearer wag_")
-            if token_mode:  # authenticate before reading the body
-                agent_id, why = agent_api.agent_for(self.headers.get("Authorization"))
-                if agent_id is None:
-                    self.close_connection = True
-                    return self._refuse(401, {"decision": "deny", "rule": "agent-auth", "reason": why})
-            elif self.path.startswith("/_warden/"):
+            auth = self.headers.get_all("Authorization", [])
+            if (agent_api is None or len(auth) != 1 or not auth[0].startswith("Bearer wag_")
+                    or "X-Warden-Slip" in self.headers or "X-Warden-Agent" in self.headers):
                 self.close_connection = True
                 return self._refuse(401, {"decision": "deny", "rule": "agent-auth", "reason": "agent token required"})
+            agent_id, why = agent_api.agent_for(auth[0])
+            if agent_id is None:
+                self.close_connection = True
+                return self._refuse(401, {"decision": "deny", "rule": "agent-auth", "reason": why})
             body = self.rfile.read(length)
-            if token_mode:
-                # Agent-token mode: the agent proved who it is; the proxy picks its slip.
-                if self.path.startswith("/_warden/"):
-                    status, obj = agent_api.handle(self.command, self.path, agent_id, body)
-                    return self._send(status, [("Content-Type", "application/json")], json.dumps(obj).encode())
-                slip_token = agent_api.slip_token_for(agent_id)
+            if len(body) != length:
+                return self._refuse(400, {"decision": "deny", "rule": "bad-request", "reason": "incomplete body"})
+            if self.path.startswith("/_warden/"):
+                status, obj = agent_api.handle(self.command, self.path, agent_id, body)
+                return self._send(status, [("Content-Type", "application/json")], json.dumps(obj).encode())
+            slip_token = agent_api.slip_token_for(agent_id)
             with lock_for(self.command, self.path):
                 self._decide_and_forward(body, slip_token, agent_id)
 

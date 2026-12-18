@@ -19,7 +19,7 @@ class Outcome:
     decision: Decision
     method: str
     path: str
-    agent_id: str  # as claimed by the request header
+    agent_id: str  # authenticated by the proxy
     slip: Slip | None = None
     action: str = ""  # "" when the route is unknown
     repo: str = ""
@@ -90,7 +90,7 @@ class Enforcer:
         if self.halted.is_set():
             return out(False, "storage-failure", "proxy halted until storage is repaired and proxy restarted")
         if not slip_token:
-            return out(False, "no-slip", "request has no X-Warden-Slip header")
+            return out(False, "no-slip", "agent has no active slip")
         try:
             slip = Slip.from_token(slip_token)
         except ValueError as e:

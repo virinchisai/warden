@@ -104,7 +104,7 @@ def test_proxy_returns_502_when_token_provider_fails(tmp_path):
     """A broken app identity must not fall back to forwarding without auth."""
     import time
 
-    from test_proxy_server import FakeGitHub, call, serve
+    from test_proxy_server import FakeGitHub, call, register, serve
 
     from warden import signer
     from warden.proxy import Enforcer, make_server
@@ -119,10 +119,11 @@ def test_proxy_returns_502_when_token_provider_fails(tmp_path):
     def broken():
         raise ValueError("GitHub App token exchange failed: HTTP 401")
 
+    token, api = register(tmp_path, slip)
     proxy = serve(make_server("127.0.0.1", 0, Enforcer(tmp_path / "keys", tmp_path / "r.jsonl", lambda r, n: None),
-                              f"http://127.0.0.1:{upstream.server_port}", broken, lambda o: None))
+                              f"http://127.0.0.1:{upstream.server_port}", broken, lambda o: None, api))
     try:
-        status, _, body = call(proxy.server_port, "GET", "/repos/acme/api/pulls", slip)
+        status, _, body = call(proxy.server_port, "GET", "/repos/acme/api/pulls", token)
         assert status == 502 and "token exchange failed" in body["warden"]["reason"]
         assert FakeGitHub.calls == []
     finally:

@@ -180,7 +180,7 @@ class Slip:
         )
 
     def to_token(self) -> str:
-        """Compact form for the X-Warden-Slip header: unpadded base64url of canonical JSON."""
+        """Compact form for inspection: unpadded base64url of canonical JSON."""
         return base64.urlsafe_b64encode(signer.canonical(self.to_dict())).decode().rstrip("=")
 
     @classmethod

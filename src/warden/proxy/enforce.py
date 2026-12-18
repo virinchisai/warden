@@ -122,7 +122,9 @@ class Enforcer:
 
         context = dict(route.context)
         permitted = self.policy.permits(route.repo, slip.issuer, route.action)
-        if permitted and route.action == "pulls:merge" and slip.scope.covers_repo(route.repo):
+        if (permitted and route.action == "pulls:merge" and slip.scope.covers_repo(route.repo)
+                and route.action in slip.scope.allow
+                and not any(r.action == route.action and not r.when for r in slip.scope.deny)):
             context["base"] = self._pr_base(route.repo, route.pr_number)
         decision = slip.scope.check(route.repo, route.action, context)
         if decision.allowed and permitted:

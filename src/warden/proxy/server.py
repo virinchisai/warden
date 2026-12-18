@@ -50,12 +50,14 @@ def _request(u: SplitResult, method: str, path: str, headers: dict, body: bytes 
         conn.close()
 
 
-Token = str | None | Callable[[], str]  # a fixed token, none, or a provider (e.g. GitHub App) called per request
+Token = str | None | Callable[[str, str], str]  # a fixed token, none, or a provider (e.g. GitHub App) called per request
 RecordResult = Callable[[str, int, str], None]
 
 
-def _auth(token: Token) -> dict:
-    value = token() if callable(token) else token
+def _auth(token: Token, repo: str, action: str) -> dict:
+    value = token(repo, action) if callable(token) else token
+    if callable(token) and not value:
+        raise ValueError("GitHub App did not supply a token")
     return {"Authorization": f"Bearer {value}"} if value else {}
 
 
@@ -64,7 +66,7 @@ def pr_base_lookup(upstream: str, token: Token) -> Callable[[str, int], str | No
     u = _parse_upstream(upstream)
 
     def lookup(repo: str, number: int) -> str | None:
-        headers = {"Accept": "application/vnd.github+json", "User-Agent": "warden-proxy", **_auth(token)}
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "warden-proxy", **_auth(token, repo, "pulls:read")}
         status, _, body = _request(u, "GET", f"/repos/{repo}/pulls/{number}", headers, None)
         if status != 200:
             return None
@@ -79,7 +81,7 @@ def source_lookup(upstream: str, token: Token, branch: str) -> Callable[[str], s
 
     def lookup(repo):
         try:
-            headers = {"Accept": "application/vnd.github+json", "User-Agent": "warden-proxy", **_auth(token)}
+            headers = {"Accept": "application/vnd.github+json", "User-Agent": "warden-proxy", **_auth(token, repo, "contents:read")}
             status, _, raw = _request(u, "GET", f"/repos/{repo}/git/ref/heads/{branch}", headers, None)
             data = json.loads(raw)
             if status == 200 and data["ref"] == f"refs/heads/{branch}":
@@ -237,7 +239,7 @@ def make_server(
             state, status, request_id = "not-sent", 0, ""
             error, error_status = "", 502
             try:
-                headers.update(_auth(token))
+                headers.update(_auth(token, outcome.repo, outcome.action))
                 if not enforcer.still_active(outcome.slip):
                     error, error_status = "permission no longer active before forwarding", 403
                 else:

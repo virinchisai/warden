@@ -3,6 +3,7 @@
 import base64
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -10,7 +11,7 @@ import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 
-from warden.proxy.github_app import GitHubAppToken
+from warden.proxy.github_app import PERMISSIONS, GitHubAppToken
 from warden.signer.github_app import github_app_jwt
 
 NOW = 1_800_000_000
@@ -57,10 +58,13 @@ class FakeAppAPI(BaseHTTPRequestHandler):
     def do_POST(self):
         assert self.path == "/app/installations/7/access_tokens"
         _, claims = verify_jwt(self.headers["Authorization"].removeprefix("Bearer "), self.public_key)
-        FakeAppAPI.mints.append(claims)
+        scope = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        FakeAppAPI.mints.append({**claims, **scope})
         n = len(FakeAppAPI.mints)
         expires = datetime.fromtimestamp(claims["iat"] + 60 + 3600, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        body = json.dumps({"token": f"ghs_{n}", "expires_at": expires} if self.status == 201 else {"message": "nope"}).encode()
+        result = {"token": f"ghs_{n}", "expires_at": expires, "permissions": scope["permissions"],
+                  "repositories": [{"full_name": "acme/" + name} for name in scope["repositories"]]}
+        body = json.dumps(result if self.status == 201 else {"message": "nope"}).encode()
         self.send_response(self.status)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -82,17 +86,17 @@ def test_installation_token_cached_then_refreshed(app_api):
     url, key_path = app_api
     now = [NOW]
     provider = GitHubAppToken(url, "42", "7", key_path, clock=lambda: now[0])
-    assert provider() == "ghs_1" and provider() == "ghs_1"
+    assert provider("acme/api", "pulls:read") == "ghs_1" and provider("acme/api", "pulls:read") == "ghs_1"
     assert len(FakeAppAPI.mints) == 1 and FakeAppAPI.mints[0]["iss"] == "42"
     now[0] += 3600 - 300  # inside the 5-minute refresh margin
-    assert provider() == "ghs_2"
+    assert provider("acme/api", "pulls:read") == "ghs_2"
 
 
 def test_failed_exchange_raises(app_api):
     url, key_path = app_api
     FakeAppAPI.status = 404
     with pytest.raises(ValueError, match="HTTP 404"):
-        GitHubAppToken(url, "42", "7", key_path, clock=lambda: NOW)()
+        GitHubAppToken(url, "42", "7", key_path, clock=lambda: NOW)("acme/api", "pulls:read")
 
 
 def test_missing_key_file_raises(tmp_path):
@@ -116,7 +120,8 @@ def test_proxy_returns_502_when_token_provider_fails(tmp_path):
     FakeGitHub.calls = []
     upstream = serve(ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHub))
 
-    def broken():
+    def broken(repo, action):
+        assert (repo, action) == ("acme/api", "pulls:read")
         raise ValueError("GitHub App token exchange failed: HTTP 401")
 
     token, api = register(tmp_path, slip)
@@ -129,3 +134,40 @@ def test_proxy_returns_502_when_token_provider_fails(tmp_path):
     finally:
         proxy.shutdown()
         upstream.shutdown()
+
+
+def test_scoped_tokens_and_parallel_refresh(app_api):
+    from warden.proxy.routes import ACTIONS
+
+    assert set(PERMISSIONS) == set(ACTIONS)
+    url, key = app_api
+    provider = GitHubAppToken(url, "42", "7", key, clock=lambda: NOW)
+    assert not FakeAppAPI.mints
+    with ThreadPoolExecutor(8) as pool:
+        tokens = list(pool.map(lambda _: provider("acme/api", "contents:read"), range(32)))
+    assert set(tokens) == {"ghs_1"}
+    assert provider("acme/api", "contents:write") == "ghs_2"
+    assert provider("acme/other", "contents:read") == "ghs_3"
+    assert provider("ACME/API", "pulls:create") == "ghs_4"
+    assert [(r["repositories"], r["permissions"]) for r in FakeAppAPI.mints] == [
+        (["api"], {"contents": "read"}), (["api"], {"contents": "write"}),
+        (["other"], {"contents": "read"}), (["API"], {"pull_requests": "write"})]
+    for repo, action in [("acme/*", "pulls:read"), ("acme/api", "future:admin")]:
+        with pytest.raises(ValueError, match="scope"):
+            provider(repo, action)
+    with pytest.raises(ValueError, match="unexpected token scope"):
+        provider("another/api", "contents:read")
+
+
+@pytest.mark.parametrize("change", [
+    {"repositories": []}, {"repositories": [{"full_name": "acme/api"}, {"full_name": "acme/b"}]},
+    {"permissions": {"contents": "write"}}, {"permissions": {"contents": "read", "issues": "read"}},
+    {"token": ""}, {"expires_at": "invalid"},
+])
+def test_unverifiable_token_response_is_never_used(app_api, monkeypatch, change):
+    url, key = app_api
+    response = {"token": "secret", "expires_at": "2030-01-01T01:00:00Z",
+                "permissions": {"contents": "read"}, "repositories": [{"full_name": "acme/api"}], **change}
+    monkeypatch.setattr("warden.proxy.github_app._request", lambda *args: (201, [], json.dumps(response)))
+    with pytest.raises(ValueError, match="unexpected token scope"):
+        GitHubAppToken(url, "42", "7", key, clock=lambda: NOW)("acme/api", "contents:read")

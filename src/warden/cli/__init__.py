@@ -252,12 +252,11 @@ def cmd_proxy(cfg, args) -> int:
         from warden.proxy.github_app import GitHubAppToken
 
         token = GitHubAppToken(cfg.upstream, cfg.github_app_id, cfg.github_installation_id, cfg.github_app_key)
-        token()  # fail at start if the app key or installation is wrong
         print(f"GitHub identity: app {cfg.github_app_id}, installation {cfg.github_installation_id}", file=sys.stderr)
     else:
         token = os.environ.get(cfg.token_env)
         if not token:
-            print(f"warning: ${cfg.token_env} is not set; forwarding without a GitHub token", file=sys.stderr)
+            raise CliError(f"${cfg.token_env} is required when no GitHub App is configured")
     server, log = build_proxy(cfg, token)
     scheme = "https" if cert else "http"
     address = f"[{host}]" if ":" in host else host

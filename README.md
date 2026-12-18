@@ -2,6 +2,12 @@
 
 **Permission slips for AI agents on GitHub.** Let an agent propose a fix while a human controls what reaches the repository. Warden checks GitHub REST calls against signed, short-lived permissions, blocks prohibited actions and records decisions and upstream results in a tamper-evident log.
 
+[![Warden demo showing an approved fix, an open pull request, a blocked merge, revoked access and offline verification of 14 signed receipts](docs/media/warden-demo.gif)](docs/media/warden-demo.mp4)
+
+**[Watch the 36-second walkthrough (MP4)](docs/media/warden-demo.mp4)** · [Run it locally](#three-minute-evaluation)
+
+The demo uses simulated GitHub data. The agent opens a pull request, Warden blocks its merge, and the next read fails because the slip has been revoked.
+
 [Why](#-why-warden) · [How it works](#-how-it-works) · [Try it](#-try-it-in-one-command) · [Key ideas](#-key-ideas) · [Use it with your agent](#-use-it-with-your-agent) · [Security model](#-what-it-protects-against) · [Reference](#-reference)
 
 ---
@@ -80,6 +86,8 @@ Open the printed `index.html` and expand each decision. Look for the successful 
 ```bash
 warden receipts verify-bundle evidence.json --checkpoint checkpoint.json
 ```
+
+To use the same output paths as the video, run `uv run --locked --extra pq python scripts/pilot_demo.py --out demo` from the checkout. Pick a new directory each time. The script preserves existing directories.
 
 The demo keeps both files together for convenience. In production, retain the checkpoint through an independent, trusted channel. See [audit and recovery instructions](docs/deployment.md#5-checkpoint-back-up-and-recover).
 
